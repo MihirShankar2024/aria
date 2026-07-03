@@ -8,8 +8,8 @@ import { SYSTEM_PROMPT } from '../lib/ai/systemPrompt'
 import { scoreForAi, projectMeasureById, type AiSelection } from '../lib/ai/serializeForAi'
 import { AI_TOOLS } from '../lib/ai/tools'
 import { executeToolCall } from '../lib/ai/executor'
+import { routeModel } from '../lib/ai/router'
 
-const MODEL = 'claude-opus-4-8'
 // Round-trips per prompt. Packed prompts (many edits + an analysis read) can need a lot of steps;
 // too low silently truncates the work. Batching independent edits as parallel tool calls (taught in
 // the system prompt) keeps this comfortable.
@@ -89,11 +89,15 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     setTurns(ts => ts.map(t => (t.id === id ? { ...t, ...patch } : t)))
   }, [])
 
-  const send = useCallback(async (prompt: string, score: Score, selection: AiSelection, transposedView = false) => {
+  const send = useCallback(async (prompt: string, score: Score, selection: AiSelection, transposedView = false, deep = false) => {
     setError(null)
     setPending(true)
     cancelledRef.current = false
     if (selection.measureNumbers.length) focusRef.current = selection.measureNumbers
+
+    // Pick model + thinking ONCE per prompt and keep it for the whole tool loop (switching model
+    // mid-loop would break the prompt cache). Fast: Sonnet, no thinking. Deep: Opus + adaptive.
+    const route = routeModel(prompt, deep)
 
     const asstId = newTurnId()
     setTurns(ts => [...ts, { id: newTurnId(), role: 'user', text: prompt }, { id: asstId, role: 'assistant', status: 'working' }])
@@ -120,7 +124,18 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     try {
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         if (cancelledRef.current) break
-        const res = await fetchClaude({ model: MODEL, max_tokens: 8000, system, messages: withRollingCache(messages), tools: AI_TOOLS })
+        // Stream this iteration's visible text into the turn as it arrives (perceived speed). The
+        // buffer is per-iteration; prior iterations' summary stays pinned via finalText.
+        let liveText = ''
+        const t0 = performance.now()
+        const res = await fetchClaude(
+          { model: route.model, max_tokens: 8000, thinking: route.thinking, system, messages: withRollingCache(messages), tools: AI_TOOLS },
+          delta => {
+            if (cancelledRef.current) return
+            liveText += delta
+            patchTurn(asstId, { text: (finalText ? finalText + '\n' : '') + liveText })
+          },
+        )
         setCacheHit(res.usage?.cache_read_input_tokens ?? null)
         lastStop = res.stop_reason
         messages.push({ role: 'assistant', content: res.content as Anthropic.Messages.ContentBlockParam[] })
@@ -139,6 +154,21 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
         const orderedBlocks = res.content
           .filter((b): b is Anthropic.Messages.ToolUseBlock => b.type === 'tool_use')
           .sort((a, b) => rank(a.name) - rank(b.name))
+        // Dev-only trace to verify model routing, batching (toolCalls length per iteration), cache
+        // hits, and per-hop latency. See the plan's verification section.
+        if (import.meta.env.DEV) {
+          console.debug('[aria]', {
+            iter: i,
+            model: res.model,
+            thinking: route.thinking.type,
+            toolCalls: orderedBlocks.map(b => b.name),
+            stop_reason: res.stop_reason,
+            ms: Math.round(performance.now() - t0),
+            cache_read: res.usage?.cache_read_input_tokens,
+            in: res.usage?.input_tokens,
+            out: res.usage?.output_tokens,
+          })
+        }
         for (const block of orderedBlocks) {
           if (block.name === 'askUser') {
             const input = block.input as { question?: string; options?: string[]; multiSelect?: boolean }
@@ -147,7 +177,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
             toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: answer })
             continue
           }
-          const outcome = executeToolCall(working, block.name, block.input as Record<string, unknown>)
+          const outcome = executeToolCall(working, block.name, block.input as Record<string, unknown>, transposedView)
           let resultForModel = outcome.result
           if (!outcome.isError && outcome.actions.length) {
             for (const a of outcome.actions) { working = scoreReducer(working, a); stagedActions.push(a) }
@@ -159,7 +189,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
             // later turns anchor markings/articulations/ties without re-reading.
             const inp = block.input as { partId?: string; measureId?: string }
             if (inp.partId && inp.measureId) {
-              const measure = projectMeasureById(working, inp.partId, inp.measureId)
+              const measure = projectMeasureById(working, inp.partId, inp.measureId, transposedView)
               if (measure) resultForModel = { ...(outcome.result as object), measure }
             }
           }

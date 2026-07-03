@@ -11,6 +11,9 @@ export interface AiRelayRequest {
   system?: Anthropic.Messages.TextBlockParam[] | string
   messages: Anthropic.Messages.MessageParam[]
   tools?: Anthropic.Messages.Tool[]
+  // Thinking config for this turn. Fast path sends { type: 'disabled' } (Sonnet, no reasoning
+  // pass); deep path sends { type: 'adaptive' } (Opus). Omitted → the relay leaves it off.
+  thinking?: Anthropic.Messages.ThinkingConfigParam
 }
 
 export interface AiRelayResponse {

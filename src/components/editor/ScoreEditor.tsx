@@ -712,14 +712,14 @@ export function ScoreEditor() {
     <div className="relative min-h-screen text-white flex flex-col">
       {/* AI prompt box: native Score → Claude tool use → commands.* → staged diff → approve. */}
       <AiPromptBox
-        onSubmit={(prompt) => {
+        onSubmit={(prompt, deep) => {
           const selection: AiSelection = {
             partIds: [...new Set(score.parts.filter(p => p.measures.some(m => m.notes.some(n => selectedNoteIds.has(n.id)))).map(p => p.id))],
             measureNumbers: [...new Set(score.parts.flatMap(p => p.measures.filter(m => m.notes.some(n => selectedNoteIds.has(n.id))).map(m => m.number)))],
             noteIds: [...selectedNoteIds],
             cursor: aiCursorRef.current ?? undefined,
           }
-          return ai.send(prompt, score, selection, transposedView)
+          return ai.send(prompt, score, selection, transposedView, deep)
         }}
         turns={ai.turns}
         pending={ai.pending}

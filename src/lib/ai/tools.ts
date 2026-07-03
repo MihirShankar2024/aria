@@ -33,7 +33,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
 
 export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   // ── entry ──
-  tool('placeNote', "Place a note. Same duration as a near note chords; different duration inserts after; near a rest replaces it; append adds at the end. For transposing instruments, set pitchSpace:'written' to give a written pitch (default 'concert').",
+  tool('placeNote', "Place a note. Same duration as a near note chords; different duration inserts after; near a rest replaces it; append adds at the end. pitch is in the part's displayed space by default (written for a part shown transposed, i.e. displayPitch:'written'); pass pitchSpace to override.",
     { partId: { type: 'string' }, measureId: { type: 'string' }, pitch: PITCH, duration: DURATION, dots: DOTS, voice: VOICE, anchor: ANCHOR, articulation: ARTICULATION, pitchSpace: { type: 'string', enum: ['concert', 'written'] } },
     ['partId', 'measureId', 'pitch', 'duration', 'dots', 'voice', 'anchor']),
   tool('placeRest', 'Place a rest. Near a note replaces it with a rest; append adds at the end.',
@@ -42,11 +42,11 @@ export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   tool('replaceWithRest', 'Turn an existing event into a rest.',
     { partId: { type: 'string' }, measureId: { type: 'string' }, eventId: { type: 'string' }, duration: DURATION, dots: DOTS, voice: VOICE },
     ['partId', 'measureId', 'eventId', 'duration', 'dots', 'voice']),
-  tool('addChordNote', "Add a pitch onto an existing note (make/extend a chord). pitchSpace:'written' for transposing instruments.",
+  tool('addChordNote', "Add a pitch onto an existing note (make/extend a chord). pitch is in the part's displayed space by default (written for a displayPitch:'written' part); pass pitchSpace to override.",
     { partId: { type: 'string' }, measureId: { type: 'string' }, noteId: { type: 'string' }, pitch: PITCH, articulation: ARTICULATION, pitchSpace: { type: 'string', enum: ['concert', 'written'] } },
     ['partId', 'measureId', 'noteId', 'pitch']),
-  tool('removeChordNote', 'Remove one pitch from a chord (not the last tone).',
-    { partId: { type: 'string' }, measureId: { type: 'string' }, noteId: { type: 'string' }, pitch: PITCH },
+  tool('removeChordNote', "Remove one pitch from a chord (not the last tone). pitch is matched in the part's displayed space (written for a displayPitch:'written' part); pass pitchSpace to override.",
+    { partId: { type: 'string' }, measureId: { type: 'string' }, noteId: { type: 'string' }, pitch: PITCH, pitchSpace: { type: 'string', enum: ['concert', 'written'] } },
     ['partId', 'measureId', 'noteId', 'pitch']),
   tool('deleteEvent', 'Delete an event.',
     { partId: { type: 'string' }, measureId: { type: 'string' }, noteId: { type: 'string' } },
@@ -78,7 +78,7 @@ export const AI_TOOLS: Anthropic.Messages.Tool[] = [
     { partId: { type: 'string' }, measureId: { type: 'string' }, tupletId: { type: 'string' } },
     ['partId', 'measureId', 'tupletId']),
   tool('placeTupletNote', 'Enter a note (omit pitch for a rest) into a tuplet, e.g. write a triplet. played:inSpaceOf is the ratio (3:2 = triplet); baseDuration/baseDots = the tuplet unit; duration/dots = this event; atIndex = voice-local position; targetRestId optional to fill a reserved slot.',
-    { partId: { type: 'string' }, measureId: { type: 'string' }, voice: VOICE, played: { type: 'integer' }, inSpaceOf: { type: 'integer' }, baseDuration: DURATION, baseDots: DOTS, duration: DURATION, dots: DOTS, pitch: PITCH, atIndex: { type: 'integer' }, targetRestId: { type: 'string' } },
+    { partId: { type: 'string' }, measureId: { type: 'string' }, voice: VOICE, played: { type: 'integer' }, inSpaceOf: { type: 'integer' }, baseDuration: DURATION, baseDots: DOTS, duration: DURATION, dots: DOTS, pitch: PITCH, atIndex: { type: 'integer' }, targetRestId: { type: 'string' }, pitchSpace: { type: 'string', enum: ['concert', 'written'] } },
     ['partId', 'measureId', 'voice', 'played', 'inSpaceOf', 'baseDuration', 'baseDots', 'duration', 'dots', 'atIndex']),
   // ── structure & globals ──
   tool('addMeasures', 'Append measures at the end.', { count: { type: 'integer' } }, ['count']),
@@ -97,10 +97,10 @@ export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   tool('listMarkings', 'List valid marking symbolIds (dynamics/ornaments/symbols/text) for addMarking, so you use a real id instead of guessing.', {}, []),
   tool('getMeasures', 'Read full note detail for a measure-number range (use on large scores to inspect bars outside the focus window before editing them).', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' }, partId: { type: 'string' } }, ['fromMeasure', 'toMeasure']),
   // ── read-only analysis (the "ears") ──
-  tool('getSoundingTimeline', 'Read the resolved sounding pitches: vertical sonorities + per-voice lines over a measure range.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
-  tool('analyzeHarmony', 'Identify chords, Roman numerals vs the key, and non-chord tones over a measure range.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
-  tool('findDissonances', 'Find harsh intervals (minor 2nd, major 7th, tritone) with note locations.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
-  tool('checkVoiceLeading', 'Detect parallel fifths/octaves, large leaps, and out-of-key notes.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
+  tool('getSoundingTimeline', 'Read the resolved sounding pitches (CONCERT pitch): vertical sonorities + per-voice lines over a measure range.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
+  tool('analyzeHarmony', 'Identify chords, Roman numerals vs the key, and non-chord tones over a measure range. Reports CONCERT (sounding) pitch.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
+  tool('findDissonances', 'Find harsh intervals (minor 2nd, major 7th, tritone) with note locations. CONCERT (sounding) pitch.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
+  tool('checkVoiceLeading', 'Detect parallel fifths/octaves, large leaps, and out-of-key notes. CONCERT (sounding) pitch.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
 ]
 
 /** Tool names that mutate the score (go through the approve gate). Everything else is read-only. */

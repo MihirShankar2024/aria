@@ -7,7 +7,7 @@ import { getInstrument } from '../instruments'
 import { writtenPitchToConcert } from '../transposition/transpose'
 import { buildAnnotation } from '../../components/editor/annotationSpawn'
 import { EDIT_TOOLS } from './tools'
-import { projectMeasures } from './serializeForAi'
+import { projectMeasures, partDisplaySpace } from './serializeForAi'
 import { getSoundingTimeline, analyzeHarmony, findDissonances, checkVoiceLeading } from './analysis'
 
 /**
@@ -41,11 +41,11 @@ const s = (v: unknown) => v as string
 const n = (v: unknown) => v as number
 const vn = (v: unknown) => v as VoiceNumber
 
-export function executeToolCall(score: Score, name: string, input: In): ExecOutcome {
+export function executeToolCall(score: Score, name: string, input: In, transposedView = false): ExecOutcome {
   // ── read-only ──
   switch (name) {
     case 'listMarkings': return { isError: false, result: { markings: ANNOTATION_CATALOG.flatMap(cat => cat.entries.map(e => ({ symbolId: e.symbolId, label: e.label, kind: e.spawn }))) }, actions: [] }
-    case 'getMeasures': return { isError: false, result: projectMeasures(score, n(input.fromMeasure), n(input.toMeasure), input.partId as string | undefined), actions: [] }
+    case 'getMeasures': return { isError: false, result: projectMeasures(score, n(input.fromMeasure), n(input.toMeasure), input.partId as string | undefined, transposedView), actions: [] }
     case 'getSoundingTimeline': return { isError: false, result: getSoundingTimeline(score, input), actions: [] }
     case 'analyzeHarmony': return { isError: false, result: analyzeHarmony(score, input), actions: [] }
     case 'findDissonances': return { isError: false, result: findDissonances(score, input), actions: [] }
@@ -72,11 +72,15 @@ export function executeToolCall(score: Score, name: string, input: In): ExecOutc
     const ctx = ctxFor(score, partId)
     if (!ctx) return noPart(partId)
     const part = score.parts.find(p => p.id === partId)!
-    // Build a concert Pitch from the model's {step,octave,accidental}, honoring an optional
-    // pitchSpace:'written' for transposing instruments (convert via the existing util).
+    // Build a concert Pitch from the model's {step,octave,accidental}. The pitch space defaults to
+    // the part's DISPLAYED space (written for a transposing part in transposed view — the same space
+    // the snapshot showed the model), so the model doesn't have to remember to tag every note; an
+    // explicit input.pitchSpace still wins. Written pitches are converted to the concert store.
+    const displaySpace = partDisplaySpace(part.instrument, transposedView)
     const toConcertPitch = (raw: unknown): never => {
       const p = { id: crypto.randomUUID(), ...(raw as object) } as never
-      const written = input.pitchSpace === 'written' && getInstrument(part.instrument).transposition !== 0
+      const space = (input.pitchSpace as 'concert' | 'written' | undefined) ?? displaySpace
+      const written = space === 'written' && getInstrument(part.instrument).transposition !== 0
       return (written ? writtenPitchToConcert(p, part.instrument) : p) as never
     }
     switch (name) {
@@ -97,7 +101,9 @@ export function executeToolCall(score: Score, name: string, input: In): ExecOutc
       case 'addChordNote':
         return fromCommand(cmd.addChordNote(ctx, s(input.measureId), s(input.noteId), toConcertPitch(input.pitch), input.articulation as never))
       case 'removeChordNote':
-        return fromCommand(cmd.removeChordNote(ctx, s(input.measureId), s(input.noteId), input.pitch as never))
+        // Convert like placeNote: the model gives a pitch in the part's displayed space, but the
+        // chord is stored concert — a raw written pitch would never match (step/octave/accidental).
+        return fromCommand(cmd.removeChordNote(ctx, s(input.measureId), s(input.noteId), toConcertPitch(input.pitch)))
       case 'deleteEvent':
         return fromCommand(cmd.deleteEvent(ctx, s(input.measureId), s(input.noteId)))
       case 'setEventVoice':

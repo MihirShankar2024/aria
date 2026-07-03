@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Sparkles, ArrowUp, X, Loader2, Check, RotateCcw, Square } from 'lucide-react'
+import { Sparkles, ArrowUp, X, Loader2, Check, RotateCcw, Square, Brain } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { QuestionBox } from './QuestionBox'
 import type { UiTurn } from '../../hooks/useAiAgent'
 
 export interface AiPromptBoxProps {
   turns: UiTurn[]
-  onSubmit: (prompt: string) => void | Promise<void>
+  onSubmit: (prompt: string, deep: boolean) => void | Promise<void>
   pending?: boolean
   error?: string | null
   onApprove?: (turnId: string) => void
@@ -26,6 +26,8 @@ export interface AiPromptBoxProps {
 export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove, onReject, onAnswer, onCancel, onClearChat, className }: AiPromptBoxProps) {
   const [open, setOpen] = useState(false)
   const [value, setValue] = useState('')
+  // Deep mode: force Opus + reasoning for composition/analysis. Off by default (auto-routes).
+  const [deep, setDeep] = useState(false)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -45,7 +47,7 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove
     const prompt = value.trim()
     if (!prompt || pending) return
     setValue('')
-    await onSubmit(prompt)
+    await onSubmit(prompt, deep)
   }
 
   // Opaque dark-violet surface — readable over white staves behind it.
@@ -135,7 +137,14 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove
                   className="block w-full resize-none bg-transparent px-3 py-2 text-[13px] text-white placeholder:text-white/30 outline-none"
                 />
                 <div className="flex items-center justify-between px-2 pb-1.5">
-                  <span className="px-1 text-[10px] text-white/25">⏎ send · ⇧⏎ newline</span>
+                  <button
+                    onClick={() => setDeep(d => !d)}
+                    title="Deep mode — Opus + reasoning (slower; for composition & analysis). Off = auto."
+                    className={cn('flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition',
+                      deep ? 'bg-violet-500/25 text-violet-200' : 'text-white/30 hover:text-white/55')}
+                  >
+                    <Brain className="h-3 w-3" /> {deep ? 'Deep' : 'Auto'}
+                  </button>
                   <button
                     onClick={submit}
                     disabled={!value.trim() || pending}

@@ -1,10 +1,39 @@
-import type { Score, NoteEvent, Annotation } from '../../types/score'
+import type { Score, Part, Measure, NoteEvent, Annotation } from '../../types/score'
 import { getInstrument } from '../instruments'
+import { transposeMeasuresForDisplay, transposeKeySigForDisplay } from '../transposition/transpose'
 
 /** Semitone transposition of a part's instrument (0 for non-transposing); included so the model
  *  knows when to use pitchSpace:'written'. */
 function transpositionOf(instrument: string): number {
   return getInstrument(instrument).transposition
+}
+
+/**
+ * Which pitch space a part is presented to the AI in — the SAME space the user sees on the staff.
+ * 'written' when the transposed view is on and the instrument transposes; otherwise 'concert'.
+ * When 'written', the part's notes AND key signature in the snapshot are transposed for display, so
+ * the model reads/composes/names in one space and never does semitone math itself (the executor
+ * converts written pitches back to the concert store on the way in). Ids are preserved by the
+ * transpose helpers, so id-based targeting (ties, articulations, delete) is unaffected.
+ */
+export function partDisplaySpace(instrument: string, transposedView: boolean): 'concert' | 'written' {
+  return transposedView && transpositionOf(instrument) !== 0 ? 'written' : 'concert'
+}
+
+/** A part's measures in its displayed pitch space (written for a transposing part in transposed
+ *  view, else the raw concert measures). Ids are preserved. */
+function displayMeasures(part: Part, transposedView: boolean): Measure[] {
+  return partDisplaySpace(part.instrument, transposedView) === 'written'
+    ? transposeMeasuresForDisplay(part.measures, part.instrument)
+    : part.measures
+}
+
+/** Extra part-level fields for a written (transposed-view) part: a flag the model reads, plus the
+ *  part's base key signature already in its displayed space (overrides globalKeySig for this part). */
+function displayKeyFields(score: Score, part: Part, transposedView: boolean): Record<string, unknown> {
+  return partDisplaySpace(part.instrument, transposedView) === 'written'
+    ? { displayPitch: 'written', keySig: transposeKeySigForDisplay(score.globalKeySig, part.instrument) }
+    : {}
 }
 
 /** What the user currently has selected/targeted, so the model knows where to act by default. */
@@ -84,6 +113,8 @@ export interface ScoreViewOpts {
  */
 export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreViewOpts): string {
   const measureCount = Math.max(0, ...score.parts.map(p => p.measures.length))
+  // The user's on-screen view. 'written' → transposing parts are shown (and edited) in written pitch.
+  const transposedView = (opts?.pitchDisplay ?? 'concert') === 'written'
   const head = { title: score.title, tempo: score.tempo, globalTimeSig: score.globalTimeSig, globalKeySig: score.globalKeySig, tempoChanges: score.tempoChanges, pitchDisplay: opts?.pitchDisplay ?? 'concert' }
 
   if (measureCount <= FULL_THRESHOLD) {
@@ -92,7 +123,8 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
       parts: score.parts.map(part => ({
         id: part.id, name: part.name, instrument: part.instrument, clef: part.clef, grandStaffPartnerId: part.grandStaffPartnerId,
         ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
-        measures: part.measures.map(projectMeasure),
+        ...displayKeyFields(score, part, transposedView),
+        measures: displayMeasures(part, transposedView).map(projectMeasure),
         ties: (part.ties ?? []).map(t => ({ id: t.id, from: t.from, to: t.to })),
         annotations: (part.annotations ?? []).map(projectAnnotation),
       })),
@@ -112,16 +144,20 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
     view: 'scoped',
     note: `Large score: you see a structural index + full detail for bars ${lo}–${hi}. Call getMeasures(fromMeasure,toMeasure) to read other bars before editing them.`,
     focusWindow: { fromMeasure: lo, toMeasure: hi },
-    parts: score.parts.map(part => ({
-      id: part.id, name: part.name, instrument: part.instrument, clef: part.clef, grandStaffPartnerId: part.grandStaffPartnerId,
-      ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
-      measureCount: part.measures.length,
-      // per-measure changes only (sig/key) — gives the model the structure without every note.
-      changes: part.measures.filter(m => m.timeSig || m.keySig).map(m => ({ number: m.number, ...(m.timeSig ? { timeSig: m.timeSig } : {}), ...(m.keySig ? { keySig: m.keySig } : {}) })),
-      measures: part.measures.filter(m => m.number >= lo && m.number <= hi).map(projectMeasure),
-      ties: (part.ties ?? []).map(t => ({ id: t.id, from: t.from, to: t.to })),
-      annotations: (part.annotations ?? []).map(projectAnnotation),
-    })),
+    parts: score.parts.map(part => {
+      const dm = displayMeasures(part, transposedView)
+      return {
+        id: part.id, name: part.name, instrument: part.instrument, clef: part.clef, grandStaffPartnerId: part.grandStaffPartnerId,
+        ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
+        ...displayKeyFields(score, part, transposedView),
+        measureCount: part.measures.length,
+        // per-measure changes only (sig/key) — gives the model the structure without every note.
+        changes: dm.filter(m => m.timeSig || m.keySig).map(m => ({ number: m.number, ...(m.timeSig ? { timeSig: m.timeSig } : {}), ...(m.keySig ? { keySig: m.keySig } : {}) })),
+        measures: dm.filter(m => m.number >= lo && m.number <= hi).map(projectMeasure),
+        ties: (part.ties ?? []).map(t => ({ id: t.id, from: t.from, to: t.to })),
+        annotations: (part.annotations ?? []).map(projectAnnotation),
+      }
+    }),
     selection,
   })
 }
@@ -133,17 +169,28 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
  * now full, and re-places into it (notes get cloned; the second pass overflows). Returns null if the
  * part/measure is gone.
  */
-export function projectMeasureById(score: Score, partId: string, measureId: string) {
-  const measure = score.parts.find(p => p.id === partId)?.measures.find(m => m.id === measureId)
-  return measure ? projectMeasure(measure) : null
+export function projectMeasureById(score: Score, partId: string, measureId: string, transposedView = false) {
+  const part = score.parts.find(p => p.id === partId)
+  const measure = part?.measures.find(m => m.id === measureId)
+  if (!part || !measure) return null
+  // Echo the bar in the SAME space the snapshot uses, so a written part's echo matches its focus window.
+  const dm = partDisplaySpace(part.instrument, transposedView) === 'written'
+    ? transposeMeasuresForDisplay([measure], part.instrument)[0]
+    : measure
+  return projectMeasure(dm)
 }
 
-/** Full detail for a measure-number range (the `getMeasures` read tool). */
-export function projectMeasures(score: Score, fromMeasure: number, toMeasure: number, partId?: string) {
+/** Full detail for a measure-number range (the `getMeasures` read tool). Written parts are projected
+ *  in written pitch to match the focus window the model already holds. */
+export function projectMeasures(score: Score, fromMeasure: number, toMeasure: number, partId?: string, transposedView = false) {
   return {
-    parts: score.parts.filter(p => !partId || p.id === partId).map(part => ({
-      id: part.id, name: part.name,
-      measures: part.measures.filter(m => m.number >= fromMeasure && m.number <= toMeasure).map(projectMeasure),
-    })),
+    parts: score.parts.filter(p => !partId || p.id === partId).map(part => {
+      const dm = displayMeasures(part, transposedView)
+      return {
+        id: part.id, name: part.name,
+        ...displayKeyFields(score, part, transposedView),
+        measures: dm.filter(m => m.number >= fromMeasure && m.number <= toMeasure).map(projectMeasure),
+      }
+    }),
   }
 }

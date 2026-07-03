@@ -124,3 +124,48 @@ pure; React StrictMode double-invokes them, so the BATCH dispatched twice — th
 the same notes (same ids) → visible clone. Preview folds the actions once, so it looked fine.
 **Fix:** read staged actions from a new `turnsRef`, dispatch once in the handler body (not double-invoked),
 then mark the turn approved in a pure updater. Guarded against re-approve. Typecheck clean.
+
+## Fix #3: AI composes transposing parts in the wrong key/pitch space (2026-07-03)
+**Symptom:** Bb trumpet in concert A minor (written B minor, 2 sharps). Asked for a melody, the AI
+writes F#/C# as CONCERT notes → the concert melody is drawn from the relative major (D major) and
+"sounds major."
+**Root cause:** supersedes Part 1's minimal approach. The snapshot still sends notes + keySig in
+CONCERT while the user (default `transposedView=true`) sees WRITTEN, and never sends the part's written
+key. The model must bridge concert↔written with semitone math it does unreliably, so it mixes spaces.
+**Fix (Option A — make the AI snapshot match what the user sees):** serialize each transposing part in
+WRITTEN pitch (notes + key) when transposed view is on, reusing the tested `transposeMeasuresForDisplay`
+/ `transposeKeySigForDisplay` (they PRESERVE ids — the original "ids depend on concert" concern was
+unfounded). Model reads/composes/names in one space; executor converts back to concert on write.
+
+### Tasks
+- [ ] serializeForAi.ts: `partDisplaySpace(part, transposedView)` + `displayMeasures(part, transposedView)`
+      helpers. `scoreForAi` threads `transposedView`; per written part project displayMeasures, add
+      `displayPitch:'written'` + part-level `keySig` (transposed globalKeySig base). Both full + scoped paths.
+- [ ] projectMeasureById + projectMeasures: apply the SAME per-part transform (echo + getMeasures must
+      match the focus window).
+- [ ] executor.ts: thread `transposedView` into `executeToolCall` (→ projectMeasures for getMeasures).
+      `toConcertPitch` effective space = `input.pitchSpace ?? partDisplaySpace` (explicit still wins).
+      Route `removeChordNote`'s pitch through the same conversion (latent bug: raw written never matched).
+- [ ] useAiAgent.ts: pass `transposedView` into scoreForAi, executeToolCall, projectMeasureById.
+- [ ] systemPrompt.ts: rewrite Transposing/Talking-about-pitch — a `displayPitch:'written'` part's notes
+      AND key are written; read/compose/name in that space; pitches default to the part's displayed
+      space; analysis "ears" always report CONCERT/sounding. Key-inheritance rule gains part-level keySig
+      fallback before globalKeySig.
+- [ ] tools.ts: note concert/sounding in analysis + pitchSpace descriptions.
+- [ ] Tests: written snapshot for a transposing part; executor round-trips placeNote (omitted pitchSpace)
+      to concert under written view; removeChordNote matches a written pitch. `npm test` + `tsc` clean.
+
+### Review (done)
+All tasks landed. `tsc --noEmit` clean; 48 tests pass (8 new in `transposeForAi.test.ts`).
+- serializeForAi: `partDisplaySpace` + `displayMeasures` + `displayKeyFields` helpers; all three
+  projection paths (scoreForAi full + scoped, projectMeasureById echo, projectMeasures/getMeasures) now
+  render transposing parts in written pitch + written part-level `keySig` under transposed view.
+- executor: `executeToolCall(...transposedView)`; `toConcertPitch` defaults to the part's displayed
+  space (explicit `pitchSpace` still wins); `removeChordNote` now routes through it (fixed latent bug);
+  getMeasures forwards the flag.
+- useAiAgent threads `transposedView` into the executor + echo.
+- systemPrompt: unified "Transposing instruments & pitch space" section (compose in the part's shown key;
+  don't re-interpret as concert — the exact minor→major mixup); key-inheritance rule gains part `keySig`;
+  analysis "ears" flagged as concert/sounding. tools.ts pitchSpace + analysis descriptions updated;
+  `pitchSpace` added to removeChordNote/placeTupletNote schemas.
+- Not yet done: live browser QA of the AI path (needs `vercel dev` + ANTHROPIC_API_KEY).

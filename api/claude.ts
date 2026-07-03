@@ -17,6 +17,7 @@ interface RelayRequest {
   system?: Anthropic.Messages.TextBlockParam[] | string
   messages: Anthropic.Messages.MessageParam[]
   tools?: Anthropic.Messages.Tool[]
+  thinking?: Anthropic.Messages.ThinkingConfigParam
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
@@ -31,32 +32,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return
   }
 
+  // Server-Sent Events: forward text deltas as the model generates them so the chat can render
+  // live (perceived latency), then emit a terminal `done` frame carrying the full structured
+  // message the client's agent loop needs (tool_use / thinking blocks, stop_reason, usage).
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache, no-transform')
+  res.setHeader('Connection', 'keep-alive')
+  const send = (data: unknown) => res.write(`data: ${JSON.stringify(data)}\n\n`)
+
   try {
     const body = (typeof req.body === 'string' ? JSON.parse(req.body) : req.body) as RelayRequest
-    const { model, max_tokens, system, messages, tools } = body
+    const { model, max_tokens, system, messages, tools, thinking } = body
 
     const client = new Anthropic({ apiKey })
-    // Stream + finalMessage (Tier-A): prevents HTTP timeouts on long adaptive-thinking turns. Adaptive
-    // thinking improves hard musical reasoning; the client echoes thinking blocks back unchanged, so
-    // multi-turn replay stays valid.
+    // The client picks model + thinking per turn (Sonnet + disabled for edits, Opus + adaptive for
+    // hard reasoning). We forward whatever it sends; adaptive thinking blocks are echoed back
+    // unchanged by the client, so multi-turn replay stays valid.
     const stream = client.messages.stream({
       model: model ?? 'claude-opus-4-8',
       max_tokens: max_tokens ?? 8000,
-      thinking: { type: 'adaptive' },
+      ...(thinking ? { thinking } : {}),
       ...(system ? { system } : {}),
       ...(tools && tools.length ? { tools } : {}),
       messages,
     })
+    // Only surface visible text to the UI (not thinking deltas), matching prior behavior.
+    stream.on('text', (delta: string) => send({ type: 'text', text: delta }))
     const response = await stream.finalMessage()
 
-    res.status(200).json({
+    send({
+      type: 'done',
       content: response.content,
       stop_reason: response.stop_reason,
       usage: response.usage,
       model: response.model,
     })
+    res.end()
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'
-    res.status(500).json({ error: message })
+    // If headers are already flushed we can't change the status; deliver the error on the stream.
+    if (res.headersSent) send({ type: 'error', error: message })
+    else res.status(500).json({ error: message })
+    res.end()
   }
 }

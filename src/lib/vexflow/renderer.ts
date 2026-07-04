@@ -29,6 +29,15 @@ const NOTE_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B']
 const PREVIEW_COLOR = 'rgb(139,92,246)'
 const PREVIEW_STYLE = { fillStyle: PREVIEW_COLOR, strokeStyle: PREVIEW_COLOR } as const
 
+// Paint the modifier just added to `stave` (key sig / time sig) violet when its measure's mark is
+// staged by the AI. Stave.draw() renders each modifier via drawWithStyle(), which honors the
+// modifier's own setStyle — so styling the last-added modifier tints exactly that glyph.
+function markStavePreview(stave: Stave, on: boolean | undefined): void {
+  if (!on) return
+  const mods = stave.getModifiers()
+  mods[mods.length - 1]?.setStyle(PREVIEW_STYLE)
+}
+
 // VexFlow's default accidental spacing is extremely tight (1px notehead gap, 3px between
 // columns), so dense chord clusters where every tone carries an accidental collide and
 // "bleed" into each other and the noteheads. Loosen it for legible, well-separated
@@ -936,10 +945,12 @@ export function renderStaff({
       // Key sig on first measure (skip 'C' to avoid empty key sig display for C major).
       if (effKeySig.fifths !== 0) {
         stave.addKeySignature(fifthsToVexKey(effKeySig.fifths))
+        markStavePreview(stave, previewIds?.has(`keysig:${measure.id}`))
         // Clef is ~40px wide; key sig center is roughly halfway through the key sig area.
         decorGeometry.push({ kind: 'keySig', measureIndex: 0, measureId: measure.id, x: x + 65, y: staveY + 24 })
       }
       stave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
+      markStavePreview(stave, previewIds?.has(`timesig:${measure.id}`))
     } else {
       // Show key sig change with courtesy naturals from previous key.
       const keyChanged = prevKeySig && prevKeySig.fifths !== effKeySig.fifths
@@ -947,12 +958,14 @@ export function renderStaff({
         const newKey  = fifthsToVexKey(effKeySig.fifths)
         const oldKey  = fifthsToVexKey(prevKeySig!.fifths)
         stave.addKeySignature(newKey, oldKey)
+        markStavePreview(stave, previewIds?.has(`keysig:${measure.id}`))
         decorGeometry.push({ kind: 'keySig', measureIndex: idx, measureId: measure.id, x: x + KEY_CHANGE_ALLOWANCE / 2, y: staveY + 24 })
       }
       // Show time sig change.
       const tsChanged = prevTimeSig && (prevTimeSig.beats !== effTimeSig.beats || prevTimeSig.beatType !== effTimeSig.beatType)
       if (tsChanged) {
         stave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
+        markStavePreview(stave, previewIds?.has(`timesig:${measure.id}`))
         const keyOffset = (keyChanged ? KEY_CHANGE_ALLOWANCE : 0)
         decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: measure.id, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: staveY + 24 })
       }
@@ -1136,11 +1149,15 @@ export function renderGrandStaff({
         const vexKey = fifthsToVexKey(effKeySig.fifths)
         trebleStave.addKeySignature(vexKey)
         bassStave.addKeySignature(vexKey)
+        markStavePreview(trebleStave, previewIds?.has(`keysig:${trebleMeasures[0]?.id}`))
+        markStavePreview(bassStave, previewIds?.has(`keysig:${bassMeasures[0]?.id}`))
         const trebleMeasureId = trebleMeasures[0]?.id
         if (trebleMeasureId) decorGeometry.push({ kind: 'keySig', measureIndex: 0, measureId: trebleMeasureId, x: x + 75, y: GRAND_TREBLE_Y + 24 })
       }
       trebleStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
       bassStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
+      markStavePreview(trebleStave, previewIds?.has(`timesig:${trebleMeasures[0]?.id}`))
+      markStavePreview(bassStave, previewIds?.has(`timesig:${bassMeasures[0]?.id}`))
     } else {
       const keyChanged = prevKeySig && prevKeySig.fifths !== effKeySig.fifths
       if (keyChanged) {
@@ -1148,6 +1165,8 @@ export function renderGrandStaff({
         const oldKey = fifthsToVexKey(prevKeySig!.fifths)
         trebleStave.addKeySignature(newKey, oldKey)
         bassStave.addKeySignature(newKey, oldKey)
+        markStavePreview(trebleStave, previewIds?.has(`keysig:${trebleMeasures[idx]?.id}`))
+        markStavePreview(bassStave, previewIds?.has(`keysig:${bassMeasures[idx]?.id}`))
         const trebleMeasureId = trebleMeasures[idx]?.id
         if (trebleMeasureId) decorGeometry.push({ kind: 'keySig', measureIndex: idx, measureId: trebleMeasureId, x: x + KEY_CHANGE_ALLOWANCE / 2, y: GRAND_TREBLE_Y + 24 })
       }
@@ -1155,6 +1174,8 @@ export function renderGrandStaff({
       if (tsChanged) {
         trebleStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
         bassStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
+        markStavePreview(trebleStave, previewIds?.has(`timesig:${trebleMeasures[idx]?.id}`))
+        markStavePreview(bassStave, previewIds?.has(`timesig:${bassMeasures[idx]?.id}`))
         const trebleMeasureId = trebleMeasures[idx]?.id
         const keyOffset = (keyChanged ? KEY_CHANGE_ALLOWANCE : 0)
         if (trebleMeasureId) decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: trebleMeasureId, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: GRAND_TREBLE_Y + 24 })

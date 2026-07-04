@@ -1528,7 +1528,11 @@ export function StaffCanvas({
         className="absolute pointer-events-none select-none"
         style={{ left: tm.x + 4, top: STAVE_Y - 22, zIndex: 10 }}
       >
-        <span className="text-[11px] text-black/70 font-medium">♩ = {tm.tempo}</span>
+        {/* Violet when this tempo is an AI-staged (not-yet-accepted) edit, matching the staff glyphs. */}
+        <span
+          className="text-[11px] font-medium"
+          style={{ color: previewIds?.has(`tempo:${tm.measureNumber}`) ? 'rgb(139,92,246)' : 'rgba(0,0,0,0.7)' }}
+        >♩ = {tm.tempo}</span>
       </div>
     )
   })

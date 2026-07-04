@@ -20,6 +20,7 @@ import { PlaybackComet } from '../playback/PlaybackComet'
 import { computeSystemStaveWidths } from '../../lib/vexflow/renderer'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
+import { effectiveKeySig } from '../../lib/accidentals'
 import { transposeChromatic, diatonicStep } from '../../lib/transposition/transpose'
 import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, type SelectionDrag } from './noteSelection'
 import { setClipboard } from './clipboard'
@@ -32,9 +33,14 @@ const EMPTY_ANNOTATIONS: Annotation[] = []
 const EMPTY_PREVIEW_IDS: Set<string> = new Set()
 
 /**
- * Ids (notes, ties, annotations) that are NEW or CHANGED between the live score and a preview score
- * built by folding the AI's staged actions. Used to paint exactly those glyphs purple. An id absent
- * from the live score, or whose serialized content differs, counts as a preview id.
+ * Ids that are NEW or CHANGED between the live score and a preview score built by folding the AI's
+ * staged actions. Used to paint exactly those glyphs purple. Two kinds of key:
+ *   - Real element ids (notes, ties, annotations) — an id absent from the live score, or whose
+ *     serialized content differs, counts as a preview id. Covers articulations/accidentals/dots
+ *     too, since those serialize into the note JSON.
+ *   - Synthetic marker keys for score-level marks that have no glyph id: `tempo:<measureNumber>`,
+ *     `keysig:<measureId>`, `timesig:<measureId>`. Emitted when the mark's EFFECTIVE value at that
+ *     measure differs between live and preview, so staged tempo/key/time edits also preview violet.
  */
 function computePreviewIds(live: Score, preview: Score): Set<string> {
   const ids = new Set<string>()
@@ -51,6 +57,34 @@ function computePreviewIds(live: Score, preview: Score): Set<string> {
   index(preview.parts, previewIndex)
   for (const [id, json] of previewIndex) {
     if (liveJson.get(id) !== json) ids.add(id)
+  }
+
+  // Tempo shows at measure 1 (global tempo) plus every measure carrying a tempoChange entry.
+  if (live.tempo !== preview.tempo) ids.add('tempo:1')
+  const tempoMap = (s: Score) => new Map(s.tempoChanges.map(tc => [tc.measureNumber, tc.tempo]))
+  const liveTempo = tempoMap(live), prevTempo = tempoMap(preview)
+  for (const n of new Set([...liveTempo.keys(), ...prevTempo.keys()])) {
+    if (liveTempo.get(n) !== prevTempo.get(n)) ids.add(`tempo:${n}`)
+  }
+
+  // Key/time sig: compare the effective value at each measure (matched by id across the live and
+  // preview copies of the same part) so both a global change and a per-measure override light up
+  // exactly the measures whose drawn signature actually differs.
+  const livePartById = new Map(live.parts.map(p => [p.id, p]))
+  for (const pp of preview.parts) {
+    const lp = livePartById.get(pp.id)
+    if (!lp) continue
+    const liveIdxById = new Map(lp.measures.map((m, i) => [m.id, i]))
+    pp.measures.forEach((m, pIdx) => {
+      const lIdx = liveIdxById.get(m.id)
+      if (lIdx === undefined) return   // brand-new measure — its notes already carry the preview id
+      const pk = effectiveKeySig(pp.measures, pIdx, preview.globalKeySig)
+      const lk = effectiveKeySig(lp.measures, lIdx, live.globalKeySig)
+      if (pk.fifths !== lk.fifths || pk.mode !== lk.mode) ids.add(`keysig:${m.id}`)
+      const pt = effectiveTimeSigAt(pp.measures, pIdx, preview.globalTimeSig)
+      const lt = effectiveTimeSigAt(lp.measures, lIdx, live.globalTimeSig)
+      if (pt.beats !== lt.beats || pt.beatType !== lt.beatType) ids.add(`timesig:${m.id}`)
+    })
   }
   return ids
 }
@@ -695,8 +729,11 @@ export function ScoreEditor() {
     moveDragKeys: moveDragPreview?.keys,
     moveDragSteps: moveDragPreview?.steps ?? 0,
     onMoveDragActive: handleMoveDragActive,
-    initialTempo: score.tempo,
-    tempoChanges: score.tempoChanges,
+    // Read tempo from displayScore (not live score) so AI-staged SET_TEMPO / SET_MEASURE_TEMPO
+    // edits preview instantly on the staff, same as notes/ties/glyphs. Falls back to live score
+    // when nothing is staged (displayScore === score).
+    initialTempo: displayScore.tempo,
+    tempoChanges: displayScore.tempoChanges,
     forcedStaveWidths: systemStaveWidths.length ? systemStaveWidths : undefined,
     scrollSync,
     pendingRestIds: pendingRestIdSet,

@@ -56,7 +56,7 @@ describe('projectMeasureById — echo matches the snapshot space', () => {
   it('echoes a written part in written pitch', () => {
     const s = score([measure(1, [note('quarter', 1, pitch('A', 4))])])
     const m = projectMeasureById(s, 'p1', 'm1', true)!
-    expect(m.notes[0].pitches[0].step).toBe('B')   // written
+    expect(m.notes[0]!.pitches![0].step).toBe('B')   // written
   })
 })
 

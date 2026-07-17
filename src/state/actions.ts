@@ -19,11 +19,11 @@ export type ScoreAction =
   | { type: 'FILL_MEASURE_RESTS'; partId: string; measureId: string }
   | { type: 'APPLY_MEASURE_NOTES'; edits: { partId: string; measureId: string; notes: NoteEvent[] }[]; removedIds?: string[] }
   | { type: 'UPDATE_NOTE'; partId: string; measureId: string; noteId: string; patch: Partial<Note> }
-  | { type: 'ADD_MEASURE'; partId: string }
-  | { type: 'ADD_MEASURES'; count: number }
+  | { type: 'ADD_MEASURE'; partId: string; seed: string }
+  | { type: 'ADD_MEASURES'; count: number; seed: string }
   // Insert `count` measures before measure number `at` (1-based) in every part.
   // If `at` is beyond the last measure, they're appended.
-  | { type: 'INSERT_MEASURES'; count: number; at: number }
+  | { type: 'INSERT_MEASURES'; count: number; at: number; seed: string }
   // Remove the inclusive range of measure numbers [start, end] from every part.
   | { type: 'REMOVE_MEASURES'; start: number; end: number }
   | { type: 'DELETE_MEASURE'; partId: string; measureId: string }
@@ -39,8 +39,8 @@ export type ScoreAction =
   | { type: 'SET_MEASURE_TEMPO'; measureNumber: number; tempo: number }
   | { type: 'REMOVE_MEASURE_TEMPO'; measureNumber: number }
   | { type: 'SET_TITLE'; title: string }
-  | { type: 'ADD_PART'; name: string; instrument: string; clef: Clef }
-  | { type: 'ADD_PIANO_PART' }
+  | { type: 'ADD_PART'; name: string; instrument: string; clef: Clef; seed: string }
+  | { type: 'ADD_PIANO_PART'; seed: string }
   | { type: 'REMOVE_PART'; partId: string }
   | { type: 'SET_PART_INSTRUMENT'; partId: string; instrument: string }
   | { type: 'ADD_CHORD_NOTE'; partId: string; measureId: string; noteId: string; pitch: Pitch; articulation?: ArticulationType }

@@ -20,11 +20,11 @@ export function AddInstrumentButton({ dispatch }: AddInstrumentButtonProps) {
 
   const handleAdd = (key: string) => {
     if (key === '__piano_grand__') {
-      dispatch({ type: 'ADD_PIANO_PART' })
+      dispatch({ type: 'ADD_PIANO_PART', seed: crypto.randomUUID() })
     } else {
       const inst = INSTRUMENT_DB[key]
       if (!inst) return
-      dispatch({ type: 'ADD_PART', name: inst.displayName, instrument: key, clef: inst.clef as Clef })
+      dispatch({ type: 'ADD_PART', name: inst.displayName, instrument: key, clef: inst.clef as Clef, seed: crypto.randomUUID() })
     }
     setOpen(false)
   }

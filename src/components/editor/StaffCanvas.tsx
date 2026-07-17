@@ -79,6 +79,11 @@ interface StaffCanvasProps {
   dispatch: (action: ScoreAction) => void
   /** Event/tie ids the AI proposed this turn (staged, not yet accepted): drawn purple. */
   previewIds?: Set<string>
+  /** Render-only (AI review mode): no mouse/keyboard editing, no selection contribution.
+   * Scrolling stays live so the staff still pans (and scrollSync keeps clones locked). */
+  readOnly?: boolean
+  /** Replaces the default white card background (e.g. the gold/red review tints). */
+  cardClassName?: string
   selectedDuration: Duration
   selectedAccidental: Accidental
   selectedArticulation: ArticulationType | null
@@ -183,6 +188,8 @@ export function StaffCanvas({
   transposedView = false,
   dispatch,
   previewIds,
+  readOnly = false,
+  cardClassName,
   selectedDuration,
   selectedAccidental,
   selectedArticulation,
@@ -488,7 +495,10 @@ export function StaffCanvas({
 
   // Arrow-key cursor: works whenever the mouse is inside this staff (no click needed).
   // Mouse movement resets the keyboard adjustment — the two coexist, last one wins.
+  // Skipped entirely in readOnly (review) mode — the same part renders twice then, and a
+  // second live handler would double keyboard entry.
   useEffect(() => {
+    if (readOnly) return
     const handler = (e: KeyboardEvent) => {
       // Only active when the mouse is inside this staff canvas.
       if (!mouseInStaffRef.current) return
@@ -626,7 +636,7 @@ export function StaffCanvas({
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [])
+  }, [readOnly])
 
   const commitInsert = (events: NoteEvent[]) => {
     if (insertSession) {
@@ -962,7 +972,9 @@ export function StaffCanvas({
   useEffect(() => {
     // Only contribute while a drag is active; otherwise leave the committed selection untouched
     // (a re-render must not reset it). `selContribRef` is cleared by ScoreEditor on drag start.
-    if (!isSelectMode || !onSelectContribute || !selectionDrag) return
+    // readOnly clones must never contribute — contributions are keyed by partId and a clone
+    // would collide with (and clobber) the original's hits.
+    if (readOnly || !isSelectMode || !onSelectContribute || !selectionDrag) return
     if (!layout || !containerRef.current) {
       onSelectContribute(partId, new Set())
       return
@@ -985,7 +997,7 @@ export function StaffCanvas({
       })
     }
     onSelectContribute(partId, ids)
-  }, [selectionDrag, isSelectMode, layout, partId, onSelectContribute])
+  }, [selectionDrag, isSelectMode, layout, partId, onSelectContribute, readOnly])
 
   // Snapped vertical staff-position delta (each line/space = one step), down = positive.
   const snapDeltaSteps = (y: number, startY: number) =>
@@ -1567,15 +1579,15 @@ export function StaffCanvas({
       data-staff-card="single"
       onScroll={() => { if (scrollRef.current) { scrollSync?.onScroll(scrollRef.current); setScrollLeft(scrollRef.current.scrollLeft) } }}
       className={
-        'relative bg-white rounded-lg px-4 py-8 block w-full select-none overflow-x-auto ' +
-        (isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
+        `relative ${cardClassName ?? 'bg-white'} rounded-lg px-4 py-8 block w-full select-none overflow-x-auto ` +
+        (readOnly ? 'cursor-default' : isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
       }
-      onClick={handleClick}
-      onMouseDown={handleMouseDown}
-      onMouseUp={handleMouseUp}
-      onMouseMove={handleMouseMove}
-      onMouseEnter={() => { mouseInStaffRef.current = true }}
-      onMouseLeave={() => {
+      onClick={readOnly ? undefined : handleClick}
+      onMouseDown={readOnly ? undefined : handleMouseDown}
+      onMouseUp={readOnly ? undefined : handleMouseUp}
+      onMouseMove={readOnly ? undefined : handleMouseMove}
+      onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
+      onMouseLeave={readOnly ? undefined : () => {
         mouseInStaffRef.current = false
         setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
         if (glyphEdit) setGlyphEdit(null)

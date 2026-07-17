@@ -1,4 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk'
+import { INSTRUMENT_DB } from '../instruments'
 
 // Claude tool definitions = the Phase 0 editing vocabulary + the read-only analysis "ears".
 // Args are SEMANTIC (ids, pitch by step/octave/accidental, duration, voice, anchor) — the same
@@ -26,6 +27,11 @@ const ANCHOR = {
   required: ['kind'],
 }
 const ARTICULATION = { type: 'string', enum: ['staccato', 'tenuto', 'fermata', 'accent', 'marcato', 'spiccato', 'upBow', 'downBow', 'lhPizz', 'snapPizz', 'open'] }
+// Enumerated from the instrument DB rather than free text: an unknown key yields a part with no
+// soundfont (silent), no transposition data, and a blank picker row in the sidebar. Derived so the
+// list can never drift from the DB. piano_bass is excluded — it only exists via addPianoPart.
+export const INSTRUMENT_KEYS = Object.keys(INSTRUMENT_DB).filter(k => k !== 'piano_bass')
+const INSTRUMENT = { type: 'string', enum: INSTRUMENT_KEYS }
 
 function tool(name: string, description: string, properties: Record<string, unknown>, required: string[]): Anthropic.Messages.Tool {
   return { name, description, input_schema: { type: 'object', additionalProperties: false, properties, required } as Anthropic.Messages.Tool.InputSchema }
@@ -88,9 +94,10 @@ export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   tool('setKeySig', 'Set key signature globally, or at a measure number with `at`. fifths -7..7.', { fifths: { type: 'integer' }, mode: { type: 'string', enum: ['major', 'minor'] }, at: { type: 'integer' } }, ['fifths', 'mode']),
   tool('setTempo', 'Set tempo (BPM) globally, or at a measure number with `at`.', { tempo: { type: 'number' }, at: { type: 'integer' } }, ['tempo']),
   tool('setTitle', 'Set the score title.', { title: { type: 'string' } }, ['title']),
-  tool('addPart', 'Add an instrument part.', { name: { type: 'string' }, instrument: { type: 'string' }, clef: { type: 'string', enum: ['treble', 'bass', 'alto'] } }, ['name', 'instrument', 'clef']),
+  tool('addPart', 'Add an instrument part. `instrument` must be one of the listed keys; the part name and its transposition come from that key.', { name: { type: 'string' }, instrument: INSTRUMENT, clef: { type: 'string', enum: ['treble', 'bass', 'alto'] } }, ['name', 'instrument', 'clef']),
   tool('addPianoPart', 'Add a grand-staff piano part.', {}, []),
-  tool('setPartInstrument', 'Change a part instrument.', { partId: { type: 'string' }, instrument: { type: 'string' } }, ['partId', 'instrument']),
+  tool('setPartInstrument', 'Change a part instrument.', { partId: { type: 'string' }, instrument: INSTRUMENT }, ['partId', 'instrument']),
+  tool('removePart', 'Remove an instrument part (a grand-staff piano part is removed as a whole; pass either half\'s partId). Cannot remove the only remaining part.', { partId: { type: 'string' } }, ['partId']),
   // ── interactive ──
   tool('askUser', 'Ask the user to choose or confirm, shown inline as a clickable question box. Use this instead of asking in prose and waiting for a new message. Provide options for quick answers; set multiSelect for "pick any". The user may also type a custom answer.', { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, multiSelect: { type: 'boolean' } }, ['question']),
   // ── read-only ──
@@ -109,4 +116,5 @@ export const EDIT_TOOLS = new Set([
   'setEventVoice', 'clearVoice', 'addSlurOrTie', 'removeTie', 'setArticulation', 'addMarking',
   'createTuplet', 'removeTuplet', 'placeTupletNote', 'addMeasures', 'insertMeasures', 'removeMeasures',
   'setTimeSig', 'setKeySig', 'setTempo', 'setTitle', 'addPart', 'addPianoPart', 'setPartInstrument',
+  'removePart',
 ])

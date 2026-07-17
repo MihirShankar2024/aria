@@ -5,12 +5,25 @@ import { INSTRUMENT_DB } from '../../lib/instruments'
 import type { Part } from '../../types/score'
 import type { ScoreAction } from '../../state/actions'
 
+export type PartTone = 'gold' | 'red'
+
 interface PartsSidebarProps {
   parts: Part[]
   dispatch: (action: ScoreAction) => void
   volumes: Record<string, number>
   // Sets playback volume (gain 0–1) for the given part ids — a grand staff updates both.
   onVolumeChange: (partIds: string[], volume: number) => void
+  /** AI review: per-part tint matching its staff (gold = being added, red = being deleted). */
+  tones?: Record<string, PartTone>
+  /** AI review: remove/instrument dispatch straight onto the LIVE score, which would desync the
+   *  staged actions — so they lock with the staves. Volume stays live (a mixer setting, not score
+   *  state) so the user can still balance while auditioning. */
+  readOnly?: boolean
+}
+
+const TONE_DOT: Record<PartTone, string> = {
+  gold: 'bg-amber-400',
+  red: 'bg-red-400',
 }
 
 // A compact playback-volume row shared by single parts and grand staves.
@@ -30,7 +43,7 @@ function VolumeSlider({ value, onChange }: { value: number; onChange: (v: number
   )
 }
 
-export function PartsSidebar({ parts, dispatch, volumes, onVolumeChange }: PartsSidebarProps) {
+export function PartsSidebar({ parts, dispatch, volumes, onVolumeChange, tones, readOnly = false }: PartsSidebarProps) {
   // Group grand-staff pairs so we can render them together.
   const rendered = new Set<string>()
   const groups: Array<{ type: 'single'; part: Part } | { type: 'grand'; treble: Part; bass: Part }> = []
@@ -54,11 +67,12 @@ export function PartsSidebar({ parts, dispatch, volumes, onVolumeChange }: Parts
   }
 
   const handleRemove = (partId: string) => {
-    if (parts.length <= 1) return  // always keep at least one staff
+    if (readOnly || parts.length <= 1) return  // always keep at least one staff
     dispatch({ type: 'REMOVE_PART', partId })
   }
 
   const handleInstrumentChange = (partId: string, instrument: string) => {
+    if (readOnly) return
     dispatch({ type: 'SET_PART_INSTRUMENT', partId, instrument })
   }
 
@@ -75,21 +89,24 @@ export function PartsSidebar({ parts, dispatch, volumes, onVolumeChange }: Parts
               key={group.treble.id}
               treble={group.treble}
               bass={group.bass}
-              canRemove={parts.length > 2}
+              canRemove={!readOnly && parts.length > 2}
               onRemove={() => handleRemove(group.treble.id)}
               onInstrumentChange={handleInstrumentChange}
               volume={volumes[group.treble.id] ?? 1}
               onVolumeChange={v => onVolumeChange([group.treble.id, group.bass.id], v)}
+              tone={tones?.[group.treble.id]}
             />
           ) : (
             <PartRow
               key={group.part.id}
               part={group.part}
-              canRemove={parts.length > 1}
+              canRemove={!readOnly && parts.length > 1}
               onRemove={() => handleRemove(group.part.id)}
               onInstrumentChange={handleInstrumentChange}
               volume={volumes[group.part.id] ?? 1}
               onVolumeChange={v => onVolumeChange([group.part.id], v)}
+              tone={tones?.[group.part.id]}
+              readOnly={readOnly}
             />
           ),
         )}
@@ -105,6 +122,8 @@ function PartRow({
   onInstrumentChange,
   volume,
   onVolumeChange,
+  tone,
+  readOnly = false,
 }: {
   part: Part
   canRemove: boolean
@@ -112,15 +131,19 @@ function PartRow({
   onInstrumentChange: (partId: string, instrument: string) => void
   volume: number
   onVolumeChange: (volume: number) => void
+  tone?: PartTone
+  readOnly?: boolean
 }) {
   const availableInstruments = Object.values(INSTRUMENT_DB).filter(i => i.key !== 'piano_bass')
 
   return (
     <div className="px-2">
       <div className="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-white/5 group">
-        <Music className="h-3.5 w-3.5 text-white/30 flex-shrink-0" />
+        {tone
+          ? <span className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${TONE_DOT[tone]}`} />
+          : <Music className="h-3.5 w-3.5 text-white/30 flex-shrink-0" />}
         <div className="flex-1 min-w-0">
-          <Select value={part.instrument} onValueChange={v => onInstrumentChange(part.id, v)}>
+          <Select value={part.instrument} onValueChange={v => onInstrumentChange(part.id, v)} disabled={readOnly}>
             <SelectTrigger className="w-full min-w-0 h-auto p-0 border-0 bg-transparent! hover:bg-transparent! text-xs text-white/70 hover:text-white font-medium gap-1 focus:ring-0 shadow-none [&>svg]:hidden [&>span[data-slot=select-value]]:min-w-0">
               <SelectValue />
             </SelectTrigger>
@@ -153,6 +176,7 @@ function GrandStaffRow({
   onRemove,
   volume,
   onVolumeChange,
+  tone,
 }: {
   treble: Part
   bass: Part
@@ -161,11 +185,14 @@ function GrandStaffRow({
   onInstrumentChange: (partId: string, instrument: string) => void
   volume: number
   onVolumeChange: (volume: number) => void
+  tone?: PartTone
 }) {
   return (
     <div className="px-2">
       <div className="flex items-center gap-1 px-2 py-1.5 rounded-lg hover:bg-white/5 group">
-        <span className="text-sm flex-shrink-0 leading-none">🎹</span>
+        {tone
+          ? <span className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${TONE_DOT[tone]}`} />
+          : <span className="text-sm flex-shrink-0 leading-none">🎹</span>}
         <div className="flex-1 min-w-0">
           <div className="text-xs text-white/70 font-medium truncate">Piano</div>
           <div className="text-[10px] text-white/35">Grand Staff</div>

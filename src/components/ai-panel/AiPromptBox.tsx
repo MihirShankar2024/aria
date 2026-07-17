@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Sparkles, ArrowUp, X, Loader2, Check, RotateCcw, Square, Brain } from 'lucide-react'
+import { Sparkles, ArrowUp, X, Loader2, RotateCcw, Square, Brain } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { QuestionBox } from './QuestionBox'
 import type { UiTurn } from '../../hooks/useAiAgent'
@@ -10,8 +10,6 @@ export interface AiPromptBoxProps {
   onSubmit: (prompt: string, deep: boolean) => void | Promise<void>
   pending?: boolean
   error?: string | null
-  onApprove?: (turnId: string) => void
-  onReject?: (turnId: string) => void
   onAnswer?: (answer: string) => void
   onCancel?: () => void
   onClearChat?: () => void
@@ -38,11 +36,12 @@ function RevealText({ text, animate }: { text: string; animate: boolean }) {
 }
 
 /**
- * Floating chat panel for Aria (bottom-right). Shows the full transcript, an inline staged-diff
- * Approve/Reject, and inline question boxes from the askUser tool. Opaque violet background so it
- * stays readable over white staff backgrounds. Collapses to the "Ask Aria" pill.
+ * Floating chat panel for Aria (bottom-right). Shows the full transcript and inline question boxes
+ * from the askUser tool; staged diffs are approved/discarded in the ReviewBar beside this panel.
+ * Opaque violet background so it stays readable over white staff backgrounds. Collapses to the
+ * "Ask Aria" pill.
  */
-export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove, onReject, onAnswer, onCancel, onClearChat, className }: AiPromptBoxProps) {
+export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer, onCancel, onClearChat, className }: AiPromptBoxProps) {
   const [open, setOpen] = useState(false)
   const [value, setValue] = useState('')
   // Deep mode: force Opus + reasoning for composition/analysis. Off by default (auto-routes).
@@ -140,13 +139,8 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove
                   {t.question && onAnswer && <QuestionBox question={t.question} onAnswer={onAnswer} />}
 
                   {t.staged && !t.applied && t.status !== 'working' && (
-                    <div className="mt-1 flex gap-2">
-                      <button onClick={() => onApprove?.(t.id)} className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-violet-500 py-1.5 text-[12px] font-medium text-white transition hover:bg-violet-400">
-                        <Check className="h-3.5 w-3.5" /> Accept
-                      </button>
-                      <button onClick={() => onReject?.(t.id)} className="flex-1 rounded-lg border border-white/15 bg-white/5 py-1.5 text-[12px] font-medium text-white/60 transition hover:bg-white/10 hover:text-white">
-                        Cancel
-                      </button>
+                    <div className="text-[11px] text-white/35">
+                      Review the highlighted tracks — approve or discard in the review bar.
                     </div>
                   )}
                   {t.applied && <div className={cn('text-[11px] font-medium', t.applied === 'approved' ? 'text-violet-300/80' : 'text-white/35')}>{t.applied === 'approved' ? '✓ Applied' : 'Discarded'}</div>}

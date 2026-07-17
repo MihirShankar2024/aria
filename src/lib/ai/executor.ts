@@ -6,7 +6,7 @@ import { findCatalogEntry, ANNOTATION_CATALOG } from '../annotations/catalog'
 import { getInstrument } from '../instruments'
 import { writtenPitchToConcert } from '../transposition/transpose'
 import { buildAnnotation } from '../../components/editor/annotationSpawn'
-import { EDIT_TOOLS } from './tools'
+import { EDIT_TOOLS, INSTRUMENT_KEYS } from './tools'
 import { projectMeasures, partDisplaySpace } from './serializeForAi'
 import { getSoundingTimeline, analyzeHarmony, findDissonances, checkVoiceLeading } from './analysis'
 
@@ -35,6 +35,16 @@ function fromCommand(res: CommandResult): ExecOutcome {
 
 const noPart = (partId: string): ExecOutcome => ({ isError: true, result: { ok: false, reason: 'not_found', what: 'part', id: partId }, actions: [] })
 
+// The tool schema enumerates the valid instrument keys, but a schema is guidance, not a guarantee.
+// An unknown key silently yields a part with no soundfont (silent playback), no transposition data,
+// and a blank instrument picker — so reject it and name the real keys instead of storing garbage.
+const badInstrument = (instrument: unknown): ExecOutcome | null =>
+  INSTRUMENT_KEYS.includes(instrument as string) ? null : {
+    isError: true,
+    result: { ok: false, reason: 'unknown_instrument', got: instrument, valid: INSTRUMENT_KEYS },
+    actions: [],
+  }
+
 // Minimal typed views of tool inputs (validated structurally by the command layer downstream).
 type In = Record<string, unknown>
 const s = (v: unknown) => v as string
@@ -61,9 +71,26 @@ export function executeToolCall(score: Score, name: string, input: In, transpose
     case 'setKeySig': return fromCommand(cmd.setKeySig({ fifths: n(input.fifths), mode: input.mode as 'major' | 'minor' }, input.at as number | undefined))
     case 'setTempo': return fromCommand(cmd.setTempo(n(input.tempo), input.at as number | undefined))
     case 'setTitle': return fromCommand(cmd.setTitle(s(input.title)))
-    case 'addPart': return fromCommand(cmd.addPart(s(input.name), s(input.instrument), input.clef as 'treble' | 'bass' | 'alto'))
+    case 'addPart': {
+      const bad = badInstrument(input.instrument)
+      if (bad) return bad
+      return fromCommand(cmd.addPart(s(input.name), s(input.instrument), input.clef as 'treble' | 'bass' | 'alto'))
+    }
     case 'addPianoPart': return fromCommand(cmd.addPianoPart())
-    case 'setPartInstrument': return fromCommand(cmd.setPartInstrument(s(input.partId), s(input.instrument)))
+    case 'setPartInstrument': {
+      const bad = badInstrument(input.instrument)
+      if (bad) return bad
+      return fromCommand(cmd.setPartInstrument(s(input.partId), s(input.instrument)))
+    }
+    case 'removePart': {
+      const partId = s(input.partId)
+      const part = score.parts.find(p => p.id === partId)
+      if (!part) return noPart(partId)
+      // A grand-staff pair is removed as a unit by the reducer, so count it as one track.
+      const trackCount = score.parts.filter(p => !p.grandStaffPartnerId || p.clef === 'treble').length
+      if (trackCount <= 1) return { isError: true, result: 'Cannot remove the only remaining part.', actions: [] }
+      return fromCommand(cmd.removePart(partId))
+    }
   }
 
   // ── per-part edits ──

@@ -7,8 +7,22 @@ import { INSTRUMENT_DB } from '../lib/instruments'
 
 const VOICES: readonly VoiceNumber[] = [1, 2]
 
-function createDefaultMeasure(number: number): Measure {
-  return { id: crypto.randomUUID(), number, notes: [] }
+/**
+ * Deterministic id source for one action application. The reducer MUST be pure: the AI pipeline
+ * applies each staged action THREE times — onto the agent loop's working copy (whose ids the model
+ * is told about and then targets), again to build the review preview, and again on approve. Minting
+ * with `crypto.randomUUID()` in here handed out a different id per replay, so a `placeNote` aimed at
+ * a part/measure an earlier staged action had created found nothing and silently no-opped — the new
+ * part landed empty. Creating actions therefore carry a `seed` their caller mints once, and every id
+ * born of that action is derived from it.
+ */
+function idsFrom(seed: string): () => string {
+  let n = 0
+  return () => `${seed}-${n++}`
+}
+
+function createDefaultMeasure(number: number, id: string): Measure {
+  return { id, number, notes: [] }
 }
 
 // Build the measure list for a brand-new part so it stays barline-aligned AND inherits
@@ -18,11 +32,11 @@ function createDefaultMeasure(number: number): Measure {
 // the "signatures are universal" invariant. We copy each override from a reference part
 // (the first existing part — all parts share the same overrides) keyed by measure number.
 // Tempo is already score-level (tempoChanges), so it needs no copying here.
-function createInheritedMeasures(score: Score, count: number): Measure[] {
+function createInheritedMeasures(score: Score, count: number, nextId: () => string): Measure[] {
   const reference = score.parts[0]
   return Array.from({ length: count }, (_, i) => {
     const number = i + 1
-    const measure = createDefaultMeasure(number)
+    const measure = createDefaultMeasure(number, nextId())
     const ref = reference?.measures.find(m => m.number === number)
     if (ref?.timeSig) measure.timeSig = ref.timeSig
     if (ref?.keySig) measure.keySig = ref.keySig
@@ -125,7 +139,8 @@ export function createDefaultScore(): Score {
     name: 'Trumpet in Bb',
     instrument: 'trumpet_bb',
     clef: 'treble',
-    measures: [1, 2, 3, 4, 5, 6, 7, 8].map(createDefaultMeasure),
+    // Not an action — the initial score is built once, so a fresh uuid per bar is fine here.
+    measures: [1, 2, 3, 4, 5, 6, 7, 8].map(n => createDefaultMeasure(n, crypto.randomUUID())),
   }
   return {
     id: crypto.randomUUID(),
@@ -555,16 +570,17 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         const part = draft.parts.find(p => p.id === action.partId)
         if (part) {
           const nextNum = (part.measures.at(-1)?.number ?? 0) + 1
-          part.measures.push(createDefaultMeasure(nextNum))
+          part.measures.push(createDefaultMeasure(nextNum, idsFrom(action.seed)()))
         }
         break
       }
       case 'ADD_MEASURES': {
         // Append `count` measures to every part so all tracks stay barline-aligned.
         const count = Math.max(1, Math.floor(action.count))
+        const nextId = idsFrom(action.seed)
         for (const part of draft.parts) {
           let nextNum = (part.measures.at(-1)?.number ?? 0) + 1
-          for (let i = 0; i < count; i++) part.measures.push(createDefaultMeasure(nextNum++))
+          for (let i = 0; i < count; i++) part.measures.push(createDefaultMeasure(nextNum++, nextId()))
         }
         break
       }
@@ -573,10 +589,11 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         // renumber so barlines stay aligned. Time/key-sig overrides ride along with their
         // own measure objects, so an insert never displaces a mid-score signature change.
         const count = Math.max(1, Math.floor(action.count))
+        const nextId = idsFrom(action.seed)
         for (const part of draft.parts) {
           // Clamp insertion index to [0, length]; `at` beyond the end appends.
           const idx = Math.max(0, Math.min(part.measures.length, action.at - 1))
-          const fresh = Array.from({ length: count }, () => createDefaultMeasure(0))
+          const fresh = Array.from({ length: count }, () => createDefaultMeasure(0, nextId()))
           part.measures.splice(idx, 0, ...fresh)
           renumberMeasures(part)
         }
@@ -596,8 +613,9 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           const removed = part.measures.filter(m => m.number >= start && m.number <= end)
           if (removed.length === 0) continue
           part.measures = part.measures.filter(m => m.number < start || m.number > end)
-          // Never leave a part with zero measures.
-          if (part.measures.length === 0) part.measures.push(createDefaultMeasure(0))
+          // Never leave a part with zero measures. Derived from the part id (not a fresh uuid) so
+          // this action stays replay-stable like the other measure-creating ones.
+          if (part.measures.length === 0) part.measures.push(createDefaultMeasure(0, `${part.id}-blank`))
           if (part.ties) {
             const goneIds = new Set(removed.flatMap(m => m.notes.map(n => n.id)))
             part.ties = part.ties.filter(t => !goneIds.has(t.from.note) && !goneIds.has(t.to.note))
@@ -696,25 +714,27 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         break
       }
       case 'ADD_PART': {
+        const nextId = idsFrom(action.seed)
         draft.parts.push({
-          id: crypto.randomUUID(),
+          id: nextId(),
           name: action.name,
           instrument: action.instrument,
           clef: action.clef,
-          measures: createInheritedMeasures(draft, getMeasureCount(draft) || 4),
+          measures: createInheritedMeasures(draft, getMeasureCount(draft) || 4, nextId),
         })
         break
       }
       case 'ADD_PIANO_PART': {
-        const trebleId = crypto.randomUUID()
-        const bassId = crypto.randomUUID()
+        const nextId = idsFrom(action.seed)
+        const trebleId = nextId()
+        const bassId = nextId()
         const count = getMeasureCount(draft) || 4
         draft.parts.push({
           id: trebleId,
           name: 'Piano (Treble)',
           instrument: 'piano',
           clef: 'treble',
-          measures: createInheritedMeasures(draft, count),
+          measures: createInheritedMeasures(draft, count, nextId),
           grandStaffPartnerId: bassId,
         })
         draft.parts.push({
@@ -722,7 +742,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           name: 'Piano (Bass)',
           instrument: 'piano_bass',
           clef: 'bass',
-          measures: createInheritedMeasures(draft, count),
+          measures: createInheritedMeasures(draft, count, nextId),
           grandStaffPartnerId: trebleId,
         })
         break

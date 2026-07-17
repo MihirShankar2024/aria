@@ -13,3 +13,15 @@ read `fooRef.current` inside the handler. Added `measuresRef` / `timeSigRef` for
 
 When adding logic to that handler, never reference `measures`, `timeSig`, or other props
 directly — always go through a `*.current` ref.
+
+## Verification gaps (2026-07-17)
+
+- **`npx tsc --noEmit` is a no-op in this repo.** Root `tsconfig.json` is a solution file (`"files": []`
+  + project references), so it type-checks nothing and always exits 0. Use `npx tsc -b` (or `npm run build`).
+  I reported "typecheck clean" several times on code that did not compile.
+- **Assert the effect, not the attempt.** My E2E checked that the AI *emitted* a placeNote into a new part
+  and that the track *appeared* — both passed while the note was silently dropped. A test must assert the
+  note actually landed (count noteheads after approve), or it green-lights the bug it was written for.
+- **Reducers must be pure.** `crypto.randomUUID()` inside `scoreReducer` broke the staged-action pipeline,
+  which replays each action 3× (agent loop working copy → review preview → approve dispatch). Any id the
+  model is handed must survive all three. Creating actions now carry a `seed`; ids derive from it.

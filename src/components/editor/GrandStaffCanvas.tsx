@@ -104,6 +104,11 @@ interface GrandStaffCanvasProps {
   dispatch: (action: ScoreAction) => void
   /** Event/tie ids the AI proposed this turn (staged, not yet accepted): drawn purple. */
   previewIds?: Set<string>
+  /** Render-only (AI review mode): no mouse/keyboard editing, no selection contribution.
+   * Scrolling stays live so the staff still pans (and scrollSync keeps clones locked). */
+  readOnly?: boolean
+  /** Replaces the default white card background (e.g. the gold/red review tints). */
+  cardClassName?: string
   selectedDuration: Duration
   selectedAccidental: Accidental
   selectedArticulation: ArticulationType | null
@@ -161,6 +166,8 @@ export function GrandStaffCanvas({
   keySig,
   dispatch,
   previewIds,
+  readOnly = false,
+  cardClassName,
   selectedDuration,
   selectedAccidental,
   selectedArticulation,
@@ -781,7 +788,9 @@ export function GrandStaffCanvas({
   // and report the hits up for merging. Keyed by the treble part id (unique per grand staff).
   useEffect(() => {
     // Only contribute while a drag is active; otherwise leave the committed selection untouched.
-    if (!isSelectMode || !onSelectContribute || !selectionDrag) return
+    // readOnly clones must never contribute — contributions are keyed by part id and a clone
+    // would collide with (and clobber) the original's hits.
+    if (readOnly || !isSelectMode || !onSelectContribute || !selectionDrag) return
     if (!layout || !containerRef.current) {
       onSelectContribute(treblePart.id, new Set())
       return
@@ -805,7 +814,7 @@ export function GrandStaffCanvas({
       }
     }
     onSelectContribute(treblePart.id, ids)
-  }, [selectionDrag, isSelectMode, layout, treblePart.id, onSelectContribute])
+  }, [selectionDrag, isSelectMode, layout, treblePart.id, onSelectContribute, readOnly])
 
   // A notehead hit on either stave (for click-select / drag-move in select mode).
   const noteHeadAtAny = (x: number, y: number): { note: NoteGeometry; pitchIndex: number } | null =>
@@ -1316,7 +1325,10 @@ export function GrandStaffCanvas({
     return Math.min(Math.max(last.cx + gap, last.cx + 18), endSlotX)
   }
 
+  // Skipped entirely in readOnly (review) mode — the same part renders twice then, and a
+  // second live handler would double keyboard entry.
   useEffect(() => {
+    if (readOnly) return
     const handler = (e: KeyboardEvent) => {
       if (!mouseInStaffRef.current) return
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
@@ -1451,7 +1463,7 @@ export function GrandStaffCanvas({
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [])
+  }, [readOnly])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     // A glyph-handle drag just finished — swallow the synthesized click so it doesn't place.
@@ -1570,16 +1582,16 @@ export function GrandStaffCanvas({
       data-staff-card="grand"
       onScroll={() => { if (scrollRef.current) { scrollSync?.onScroll(scrollRef.current); setScrollLeft(scrollRef.current.scrollLeft) } }}
       className={
-        'relative bg-white rounded-lg px-4 py-8 block w-full select-none overflow-x-auto ' +
-        (isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
+        `relative ${cardClassName ?? 'bg-white'} rounded-lg px-4 py-8 block w-full select-none overflow-x-auto ` +
+        (readOnly ? 'cursor-default' : isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
       }
       style={{ minHeight: GRAND_STAFF_HEIGHT + 64 }}
-      onClick={handleClick}
-      onMouseDown={handleMouseDown}
-      onMouseUp={handleMouseUp}
-      onMouseMove={handleMouseMove}
-      onMouseEnter={() => { mouseInStaffRef.current = true }}
-      onMouseLeave={() => {
+      onClick={readOnly ? undefined : handleClick}
+      onMouseDown={readOnly ? undefined : handleMouseDown}
+      onMouseUp={readOnly ? undefined : handleMouseUp}
+      onMouseMove={readOnly ? undefined : handleMouseMove}
+      onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
+      onMouseLeave={readOnly ? undefined : () => {
         mouseInStaffRef.current = false
         setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
         if (glyphEdit) setGlyphEdit(null)

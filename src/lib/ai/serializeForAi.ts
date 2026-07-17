@@ -163,6 +163,32 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
 }
 
 /**
+ * The parts that exist in `after` but not `before`, projected so the model can immediately WRITE into
+ * a part it just created. Part/measure ids are minted by the reducer at apply time, so `addPart` /
+ * `addPianoPart` can't report them from the command layer — and the score snapshot is sent only once
+ * (first user message), so without this echo the new staff is invisible for the rest of the prompt:
+ * the model has no measureId to aim at and has to give up and ask the user to re-prompt.
+ * Diffing by id covers both tools (and the grand staff's two parts) without special-casing names.
+ */
+export function describeNewParts(before: Score, after: Score, transposedView = false) {
+  const had = new Set(before.parts.map(p => p.id))
+  const fresh = after.parts.filter(p => !had.has(p.id))
+  if (!fresh.length) return null
+  return fresh.map(part => ({
+    id: part.id, name: part.name, instrument: part.instrument, clef: part.clef,
+    ...(part.grandStaffPartnerId ? { grandStaffPartnerId: part.grandStaffPartnerId } : {}),
+    ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
+    ...displayKeyFields(after, part, transposedView),
+    // Fresh bars are empty, so ids + numbers are all the model needs to target them. Capped like the
+    // snapshot's index mode: beyond that, getMeasures reads the rest on demand.
+    measures: part.measures.slice(0, FULL_THRESHOLD).map(m => ({ id: m.id, number: m.number })),
+    ...(part.measures.length > FULL_THRESHOLD
+      ? { measureCount: part.measures.length, note: `Showing the first ${FULL_THRESHOLD} bars; call getMeasures for ids beyond bar ${FULL_THRESHOLD}.` }
+      : {}),
+  }))
+}
+
+/**
  * Project a single measure by id from the (working) score, so an edit tool can echo the bar's
  * resulting content back to the model. Without this, the model only sees the original snapshot plus
  * terse {ok, placedId} results across a multi-turn edit — so it can't tell a bar it already wrote is

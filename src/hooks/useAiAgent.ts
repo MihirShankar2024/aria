@@ -5,7 +5,7 @@ import type { ScoreAction } from '../state/actions'
 import { scoreReducer } from '../state/scoreReducer'
 import { fetchClaude } from '../api/claude'
 import { SYSTEM_PROMPT } from '../lib/ai/systemPrompt'
-import { scoreForAi, projectMeasureById, type AiSelection } from '../lib/ai/serializeForAi'
+import { scoreForAi, projectMeasureById, describeNewParts, type AiSelection } from '../lib/ai/serializeForAi'
 import { AI_TOOLS } from '../lib/ai/tools'
 import { executeToolCall } from '../lib/ai/executor'
 import { routeModel } from '../lib/ai/router'
@@ -189,8 +189,15 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
           const outcome = executeToolCall(working, block.name, block.input as Record<string, unknown>, transposedView)
           let resultForModel = outcome.result
           if (!outcome.isError && outcome.actions.length) {
+            const before = working
             for (const a of outcome.actions) { working = scoreReducer(working, a); stagedActions.push(a) }
             stagedThisIter = true
+            // A part-creating call (addPart/addPianoPart) mints its ids inside the reducer, so the
+            // model can't learn them from the command result — and the snapshot is never re-sent.
+            // Echo the new staff + its bar ids so the model can write into it in the SAME prompt
+            // instead of stalling ("the sax part has no ids yet, re-prompt me").
+            const newParts = describeNewParts(before, working, transposedView)
+            if (newParts) resultForModel = { ...(outcome.result as object), newParts }
             // Echo the touched bar's resulting content so the model SEES its own edit. The score
             // snapshot is sent only once (first user message); without this, a multi-turn edit sees
             // only terse {ok, placedId} results and re-places into bars it already filled (notes get
@@ -199,7 +206,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
             const inp = block.input as { partId?: string; measureId?: string }
             if (inp.partId && inp.measureId) {
               const measure = projectMeasureById(working, inp.partId, inp.measureId, transposedView)
-              if (measure) resultForModel = { ...(outcome.result as object), measure }
+              if (measure) resultForModel = { ...(resultForModel as object), measure }
             }
           }
           toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(resultForModel), is_error: outcome.isError })
@@ -287,30 +294,30 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     setTurns([]); setError(null)
   }, [])
 
-  const approve = useCallback((turnId: string) => {
+  const approveAll = useCallback(() => {
     // Apply the batch HERE, in the handler body — never inside a setTurns updater. Updater fns must
     // be pure, and StrictMode double-invokes them, so a dispatchBatch there fires twice and the edits
     // land twice (same notes re-appended → clones). Read from turnsRef, guard against re-approve, then
-    // mark the turn approved in a pure updater.
-    const turn = turnsRef.current.find(t => t.id === turnId)
-    if (!turn?.staged || turn.applied) return
-    dispatchBatch(turn.staged.actions)
-    setTurns(ts => ts.map(t => (t.id === turnId ? { ...t, applied: 'approved' } : t)))
+    // mark the turns approved in a pure updater.
+    const staged = turnsRef.current.filter(t => t.staged && !t.applied)
+    if (!staged.length) return
+    dispatchBatch(staged.flatMap(t => t.staged!.actions))
+    const ids = new Set(staged.map(t => t.id))
+    setTurns(ts => ts.map(t => (ids.has(t.id) ? { ...t, applied: 'approved' } : t)))
   }, [dispatchBatch])
 
-  const reject = useCallback((turnId: string) => {
-    setTurns(ts => ts.map(t => (t.id === turnId ? { ...t, applied: 'rejected' } : t)))
+  const discardAll = useCallback(() => {
+    setTurns(ts => ts.map(t => (t.staged && !t.applied ? { ...t, applied: 'rejected' } : t)))
   }, [])
 
-  // The staged edits of the latest unresolved turn, surfaced so the editor can render them
-  // optimistically (in purple) on the score until the user accepts/cancels. null = nothing pending.
+  // The staged edits of ALL unresolved turns in order, surfaced so the editor can render them as the
+  // pending AI-version review (gold track clones) until the user approves/discards. Each stacked turn
+  // is staged against the preview score, so folding the concatenation over the live score is correct.
+  // null = nothing pending.
   const previewActions = useMemo<ScoreAction[] | null>(() => {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const t = turns[i]
-      if (t.staged && !t.applied) return t.staged.actions
-    }
-    return null
+    const staged = turns.filter(t => t.staged && !t.applied)
+    return staged.length ? staged.flatMap(t => t.staged!.actions) : null
   }, [turns])
 
-  return { send, pending, error, turns, cacheHit, approve, reject, answerQuestion, cancel, clearChat, previewActions }
+  return { send, pending, error, turns, cacheHit, approveAll, discardAll, answerQuestion, cancel, clearChat, previewActions }
 }

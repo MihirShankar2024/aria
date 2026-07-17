@@ -9,9 +9,11 @@ import { GrandStaffCanvas } from './GrandStaffCanvas'
 import { DurationToolbar } from './DurationToolbar'
 import type { TupletSpec } from './PolyrhythmPicker'
 import type { CatalogEntry } from '../../lib/annotations/catalog'
-import { PartsSidebar } from './PartsSidebar'
+import { PartsSidebar, type PartTone } from './PartsSidebar'
 import { AiPromptBox } from '../ai-panel/AiPromptBox'
+import { ReviewBar } from '../ai-panel/ReviewBar'
 import { useAiAgent } from '../../hooks/useAiAgent'
+import { groupParts, partsOf, computeTrackReviewPlan, computeGlobalChangeChips, type PartGroup } from '../../lib/review/reviewDiff'
 import type { AiSelection } from '../../lib/ai/serializeForAi'
 import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
@@ -87,32 +89,6 @@ function computePreviewIds(live: Score, preview: Score): Set<string> {
     })
   }
   return ids
-}
-
-type PartGroup =
-  | { type: 'single'; part: Part }
-  | { type: 'grand'; treble: Part; bass: Part }
-
-function groupParts(parts: Part[]): PartGroup[] {
-  const rendered = new Set<string>()
-  const groups: PartGroup[] = []
-  for (const part of parts) {
-    if (rendered.has(part.id)) continue
-    if (part.grandStaffPartnerId) {
-      const partner = parts.find(p => p.id === part.grandStaffPartnerId)
-      if (partner) {
-        rendered.add(part.id)
-        rendered.add(partner.id)
-        const treble = part.clef === 'treble' ? part : partner
-        const bass   = part.clef === 'treble' ? partner : part
-        groups.push({ type: 'grand', treble, bass })
-        continue
-      }
-    }
-    rendered.add(part.id)
-    groups.push({ type: 'single', part })
-  }
-  return groups
 }
 
 export function ScoreEditor() {
@@ -203,8 +179,29 @@ export function ScoreEditor() {
   const [removeTarget, setRemoveTarget] = useState<{ partId: string; name: string } | null>(null)
   const [addMeasuresOpen, setAddMeasuresOpen] = useState(false)
   const scrollSync = useScrollSync()
-  const { reportLayout, getPlaybackVisual } = usePlaybackScroll({ scrollSync, score, status })
+
+  // Optimistic preview: fold the AI's staged (unaccepted) actions onto a throwaway copy of the
+  // score. While a review is pending this is the "AI version" — rendered as gold track clones
+  // next to the untouched originals. Nothing touches the live score until approve.
+  const previewScore = useMemo<Score | null>(
+    () => (ai.previewActions ? ai.previewActions.reduce(scoreReducer, score) : null),
+    [ai.previewActions, score],
+  )
+  const reviewActive = previewScore !== null
+  // Which version the transport plays while a review is pending (ReviewBar toggle).
+  const [reviewPlaybackTarget, setReviewPlaybackTarget] = useState<'original' | 'ai'>('ai')
+  const playbackScore = reviewActive && reviewPlaybackTarget === 'ai' ? previewScore : score
+  const { reportLayout, getPlaybackVisual } = usePlaybackScroll({ scrollSync, score: playbackScore, status })
   const mainRef = useRef<HTMLElement>(null)
+
+  // Entering/leaving review: reset the transport (a paused playhead would RESUME the previously
+  // built schedule — possibly the other version), default to auditioning the AI version, and clear
+  // the selection (it may reference ids that only exist on one side of the diff).
+  useEffect(() => {
+    setReviewPlaybackTarget('ai')
+    setSelectedNoteIds(new Set())
+    reset()
+  }, [reviewActive, reset])
 
   const volumesRef = useRef(volumes)
   volumesRef.current = volumes
@@ -664,34 +661,65 @@ export function ScoreEditor() {
     [pendingRests],
   )
 
-  // Optimistic preview: fold the AI's staged (unaccepted) actions onto a throwaway copy of the
-  // score so the editor renders the proposed result. `previewIds` marks the new/changed glyphs so
-  // the renderer paints exactly those purple. Accept dispatches the actions for real (→ black);
-  // cancel clears the staged turn and `previewScore` falls back to the live score.
-  const previewScore = useMemo<Score | null>(
-    () => (ai.previewActions ? ai.previewActions.reduce(scoreReducer, score) : null),
-    [ai.previewActions, score],
-  )
+  // `previewIds` marks the new/changed glyphs so the renderer paints exactly those purple
+  // inside the gold clones. Approve dispatches the staged actions for real (→ black); discard
+  // clears the staged turns and the review view collapses back to the live score.
   const previewIds = useMemo(
     () => (previewScore ? computePreviewIds(score, previewScore) : EMPTY_PREVIEW_IDS),
     [score, previewScore],
   )
   const displayScore = previewScore ?? score
-  const displayParts = displayScore.parts
 
-  const groups = groupParts(displayParts)
+  // Review layout: live vs preview tracks categorized (gold clones / gold additions / red
+  // deletions), plus chips summarizing non-track changes for the ReviewBar.
+  const reviewPlan = useMemo(
+    () => (previewScore ? computeTrackReviewPlan(score, previewScore) : null),
+    [score, previewScore],
+  )
+  const globalChips = useMemo(
+    () => (previewScore ? computeGlobalChangeChips(score, previewScore) : []),
+    [score, previewScore],
+  )
+
+  const groups = groupParts(score.parts)
   const measureCount = Math.max(1, ...score.parts.map(p => p.measures.length))
 
-  // One shared stave-width per measure index across all parts, so barlines align
-  // vertically across every staff (standard system engraving).
+  // The sidebar mirrors the staves during review — including the AI's not-yet-approved additions,
+  // tinted to match their gold/red staff. Without this a track the AI added shows on the score but
+  // is missing from the instruments list until approve.
+  const sidebar = useMemo(() => {
+    if (!reviewPlan) return { parts: score.parts, tones: undefined }
+    const parts: Part[] = []
+    const tones: Record<string, PartTone> = {}
+    for (const entry of reviewPlan) {
+      const group = entry.kind === 'modified' ? entry.original : entry.group
+      for (const p of partsOf(group)) {
+        parts.push(p)
+        if (entry.kind === 'added') tones[p.id] = 'gold'
+        if (entry.kind === 'removed') tones[p.id] = 'red'
+      }
+    }
+    return { parts, tones }
+  }, [reviewPlan, score.parts])
+
+  // One shared stave-width per measure index across all parts, so barlines align vertically
+  // across every staff (standard system engraving). During review, live and preview parts are
+  // sized together so a track's original and clone stay measure-for-measure comparable.
   const systemStaveWidths = useMemo(
-    () => computeSystemStaveWidths(displayParts, displayScore.globalTimeSig, displayScore.globalKeySig),
-    [displayParts, displayScore.globalTimeSig, displayScore.globalKeySig],
+    () => computeSystemStaveWidths(
+      previewScore ? [...score.parts, ...previewScore.parts] : score.parts,
+      displayScore.globalTimeSig,
+      displayScore.globalKeySig,
+    ),
+    [score.parts, previewScore, displayScore.globalTimeSig, displayScore.globalKeySig],
   )
 
   const commonCanvasProps = {
     dispatch,
     previewIds,
+    // All staffs lock while a review is pending: manual edits would desync the staged actions
+    // (computed against the pre-edit score). Clones/added/removed tracks are always readOnly.
+    readOnly: reviewActive,
     selectedDuration,
     selectedAccidental,
     selectedArticulation,
@@ -756,17 +784,30 @@ export function ScoreEditor() {
             noteIds: [...selectedNoteIds],
             cursor: aiCursorRef.current ?? undefined,
           }
-          return ai.send(prompt, score, selection, transposedView, deep)
+          // Stacked prompts extend the pending review: each new turn stages against the
+          // AI-version score, so one Approve later applies everything in order.
+          return ai.send(prompt, previewScore ?? score, selection, transposedView, deep)
         }}
         turns={ai.turns}
         pending={ai.pending}
         error={ai.error}
-        onApprove={ai.approve}
-        onReject={ai.reject}
         onAnswer={ai.answerQuestion}
         onCancel={ai.cancel}
         onClearChat={ai.clearChat}
       />
+      {/* Branch review: A/B playback toggle + the single approve/discard surface. */}
+      {reviewActive && (
+        <ReviewBar
+          chips={globalChips}
+          target={reviewPlaybackTarget}
+          // reset, not pause: play() on a paused transport resumes the already-built schedule,
+          // which would keep sounding the version the toggle just switched away from.
+          onTargetChange={t => { reset(); setReviewPlaybackTarget(t) }}
+          onApprove={() => { reset(); ai.approveAll() }}
+          onDiscard={() => { reset(); ai.discardAll() }}
+          busy={ai.pending}
+        />
+      )}
       {/* Cross-track rubber band: one box in client coords so it spans every staff seamlessly. */}
       {selectionDrag && (
         <div
@@ -850,7 +891,9 @@ export function ScoreEditor() {
       {/* Body: sidebar + score */}
       <div className="flex flex-1 overflow-hidden">
         <PartsSidebar
-          parts={score.parts}
+          parts={sidebar.parts}
+          tones={sidebar.tones}
+          readOnly={reviewActive}
           dispatch={dispatch}
           volumes={volumes}
           onVolumeChange={(partIds, v) => setVolumes(prev => {
@@ -861,57 +904,124 @@ export function ScoreEditor() {
         />
 
         <main ref={mainRef} className="flex-1 px-6 pt-3 pb-8 space-y-3 overflow-y-auto">
-          {groups.map((group, groupIdx) => {
-            const playbackLayoutProps = groupIdx === 0
-              ? { onPlaybackLayoutChange: reportLayout }
-              : {}
-            if (group.type === 'grand') {
+          {(() => {
+            // Renders one track group (header + staff). During review, `source` picks which
+            // score's sigs/tempo the staff draws (live for originals, preview for clones and
+            // additions), and `keySuffix` keeps a clone's React key distinct from its original.
+            const renderGroup = (
+              group: PartGroup,
+              opts: {
+                source: Score
+                keySuffix?: string
+                cardClassName?: string
+                badge?: TrackBadge
+                previewIds: Set<string>
+                reportsLayout?: boolean
+                wrapperClassName?: string
+              },
+            ) => {
+              const playbackLayoutProps = opts.reportsLayout ? { onPlaybackLayoutChange: reportLayout } : {}
+              const canvasOverrides = {
+                previewIds: opts.previewIds,
+                cardClassName: opts.cardClassName,
+                initialTempo: opts.source.tempo,
+                tempoChanges: opts.source.tempoChanges,
+              }
+              const headerProps = {
+                badge: opts.badge,
+                canRemove: !reviewActive && groups.length > 1,
+                onAddMeasures: reviewActive ? undefined : () => setAddMeasuresOpen(true),
+              }
+              if (group.type === 'grand') {
+                return (
+                  <div key={group.treble.id + (opts.keySuffix ?? '')} className={opts.wrapperClassName}>
+                    <TrackHeader
+                      name="Piano"
+                      {...headerProps}
+                      onRemove={() => setRemoveTarget({ partId: group.treble.id, name: 'Piano' })}
+                    />
+                    <GrandStaffCanvas
+                      treblePart={group.treble}
+                      bassPart={group.bass}
+                      trebleAnnotations={group.treble.annotations ?? EMPTY_ANNOTATIONS}
+                      bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
+                      timeSig={opts.source.globalTimeSig}
+                      keySig={opts.source.globalKeySig}
+                      {...playbackLayoutProps}
+                      {...commonCanvasProps}
+                      {...canvasOverrides}
+                    />
+                  </div>
+                )
+              }
+              const { part } = group
               return (
-                <div key={group.treble.id}>
+                <div key={part.id + (opts.keySuffix ?? '')} className={opts.wrapperClassName}>
                   <TrackHeader
-                    name="Piano"
-                    canRemove={groups.length > 1}
-                    onRemove={() => setRemoveTarget({ partId: group.treble.id, name: 'Piano' })}
-                    onAddMeasures={() => setAddMeasuresOpen(true)}
+                    name={part.name}
+                    {...headerProps}
+                    onRemove={() => setRemoveTarget({ partId: part.id, name: part.name })}
                   />
-                  <GrandStaffCanvas
-                    treblePart={group.treble}
-                    bassPart={group.bass}
-                    trebleAnnotations={group.treble.annotations ?? EMPTY_ANNOTATIONS}
-                    bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
-                    timeSig={displayScore.globalTimeSig}
-                    keySig={displayScore.globalKeySig}
+                  <StaffCanvas
+                    partId={part.id}
+                    instrument={part.instrument}
+                    measures={part.measures}
+                    timeSig={opts.source.globalTimeSig}
+                    keySig={opts.source.globalKeySig}
+                    clef={part.clef}
+                    ties={part.ties ?? EMPTY_TIES}
+                    annotations={part.annotations ?? EMPTY_ANNOTATIONS}
                     {...playbackLayoutProps}
                     {...commonCanvasProps}
+                    {...canvasOverrides}
+                    onCursorChange={(c) => { aiCursorRef.current = c }}
                   />
                 </div>
               )
             }
-            const { part } = group
-            return (
-              <div key={part.id}>
-                <TrackHeader
-                  name={part.name}
-                  canRemove={groups.length > 1}
-                  onRemove={() => setRemoveTarget({ partId: part.id, name: part.name })}
-                  onAddMeasures={() => setAddMeasuresOpen(true)}
-                />
-                <StaffCanvas
-                  partId={part.id}
-                  instrument={part.instrument}
-                  measures={part.measures}
-                  timeSig={displayScore.globalTimeSig}
-                  keySig={displayScore.globalKeySig}
-                  clef={part.clef}
-                  ties={part.ties ?? EMPTY_TIES}
-                  annotations={part.annotations ?? EMPTY_ANNOTATIONS}
-                  {...playbackLayoutProps}
-                  {...commonCanvasProps}
-                  onCursorChange={(c) => { aiCursorRef.current = c }}
-                />
-              </div>
-            )
-          })}
+
+            if (!reviewPlan) {
+              return groups.map((group, i) =>
+                renderGroup(group, { source: score, previewIds, reportsLayout: i === 0 }))
+            }
+
+            const goldWrapper = 'rounded-xl bg-amber-400/10 ring-1 ring-amber-400/40 p-1.5'
+            const redWrapper = 'rounded-xl bg-red-400/10 ring-1 ring-red-500/40 p-1.5'
+            return reviewPlan.map((entry, i) => {
+              switch (entry.kind) {
+                case 'unchanged':
+                  return renderGroup(entry.group, { source: score, previewIds: EMPTY_PREVIEW_IDS, reportsLayout: i === 0 })
+                case 'modified': {
+                  const key = entry.original.type === 'grand' ? entry.original.treble.id : entry.original.part.id
+                  return (
+                    <div key={`${key}::pair`} className="rounded-xl ring-1 ring-violet-400/25 p-1.5 space-y-2">
+                      {renderGroup(entry.original, {
+                        source: score, previewIds: EMPTY_PREVIEW_IDS, reportsLayout: i === 0,
+                        badge: { text: 'Original', tone: 'neutral' },
+                      })}
+                      {renderGroup(entry.clone, {
+                        source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: 'bg-amber-50',
+                        badge: { text: 'AI version — replace', tone: 'gold' },
+                        wrapperClassName: goldWrapper,
+                      })}
+                    </div>
+                  )
+                }
+                case 'added':
+                  return renderGroup(entry.group, {
+                    source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: 'bg-amber-50',
+                    badge: { text: 'AI version — add', tone: 'gold' },
+                    wrapperClassName: goldWrapper, reportsLayout: i === 0,
+                  })
+                case 'removed':
+                  return renderGroup(entry.group, {
+                    source: score, previewIds: EMPTY_PREVIEW_IDS, cardClassName: 'bg-red-50',
+                    badge: { text: 'AI change — delete', tone: 'red' },
+                    wrapperClassName: redWrapper, reportsLayout: i === 0,
+                  })
+              }
+            })
+          })()}
         </main>
       </div>
 
@@ -926,7 +1036,7 @@ export function ScoreEditor() {
       <footer className="sticky bottom-0 px-6 py-4 border-t border-white/10 bg-black/30 backdrop-blur-sm">
         <div className="w-fit flex items-center gap-2">
           <PlaybackBar
-            score={score}
+            score={playbackScore}
             status={status}
             onPlay={handlePlay}
             onStop={pause}
@@ -947,12 +1057,20 @@ export function ScoreEditor() {
         open={addMeasuresOpen}
         onOpenChange={setAddMeasuresOpen}
         measureCount={measureCount}
-        onAppend={count => dispatch({ type: 'ADD_MEASURES', count })}
-        onInsert={(count, at) => dispatch({ type: 'INSERT_MEASURES', count, at })}
+        onAppend={count => dispatch({ type: 'ADD_MEASURES', count, seed: crypto.randomUUID() })}
+        onInsert={(count, at) => dispatch({ type: 'INSERT_MEASURES', count, at, seed: crypto.randomUUID() })}
         onRemove={(start, end) => dispatch({ type: 'REMOVE_MEASURES', start, end })}
       />
     </div>
   )
+}
+
+type TrackBadge = { text: string; tone: 'gold' | 'red' | 'neutral' }
+
+const BADGE_TONES: Record<TrackBadge['tone'], string> = {
+  gold: 'text-amber-300 bg-amber-400/15 ring-1 ring-amber-400/30',
+  red: 'text-red-300 bg-red-400/15 ring-1 ring-red-500/30',
+  neutral: 'text-white/45 bg-white/5 ring-1 ring-white/15',
 }
 
 function TrackHeader({
@@ -960,15 +1078,24 @@ function TrackHeader({
   canRemove,
   onRemove,
   onAddMeasures,
+  badge,
 }: {
   name: string
   canRemove: boolean
   onRemove: () => void
-  onAddMeasures: () => void
+  /** Omitted during AI review — measure structure is locked while a diff is pending. */
+  onAddMeasures?: () => void
+  /** Review-state pill ("Original" / "Will be added if approved" / …). */
+  badge?: TrackBadge
 }) {
   return (
     <div className="flex items-center gap-2 mb-2 group">
       <p className="text-[11px] text-white/35 font-medium tracking-widest uppercase">{name}</p>
+      {badge && (
+        <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${BADGE_TONES[badge.tone]}`}>
+          {badge.text}
+        </span>
+      )}
       {canRemove && (
         <button
           onClick={onRemove}
@@ -979,6 +1106,7 @@ function TrackHeader({
         </button>
       )}
       <div className="flex-1" />
+      {onAddMeasures && (
       <button
         onClick={onAddMeasures}
         title="Add or remove measures"
@@ -990,6 +1118,7 @@ function TrackHeader({
         </span>
         Measures
       </button>
+      )}
     </div>
   )
 }

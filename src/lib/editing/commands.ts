@@ -327,12 +327,12 @@ export function removeTuplet(ctx: PartContext, measureId: string, tupletId: stri
 
 export function addMeasures(count: number): CommandResult {
   if (count < 1) return fail({ reason: 'invalid_arg', detail: 'count < 1' })
-  return { ok: true, actions: [{ type: 'ADD_MEASURES', count }] }
+  return { ok: true, actions: [{ type: 'ADD_MEASURES', count, seed: crypto.randomUUID() }] }
 }
 
 export function insertMeasures(count: number, at: number): CommandResult {
   if (count < 1) return fail({ reason: 'invalid_arg', detail: 'count < 1' })
-  return { ok: true, actions: [{ type: 'INSERT_MEASURES', count, at }] }
+  return { ok: true, actions: [{ type: 'INSERT_MEASURES', count, at, seed: crypto.randomUUID() }] }
 }
 
 export function removeMeasures(start: number, end: number): CommandResult {
@@ -366,13 +366,17 @@ export function setTitle(title: string): CommandResult {
 }
 
 export function addPart(name: string, instrument: string, clef: Clef): CommandResult {
-  return { ok: true, actions: [{ type: 'ADD_PART', name, instrument, clef }] }
+  return { ok: true, actions: [{ type: 'ADD_PART', name, instrument, clef, seed: crypto.randomUUID() }] }
 }
 
 export function addPianoPart(): CommandResult {
-  return { ok: true, actions: [{ type: 'ADD_PIANO_PART' }] }
+  return { ok: true, actions: [{ type: 'ADD_PIANO_PART', seed: crypto.randomUUID() }] }
 }
 
 export function setPartInstrument(partId: string, instrument: string): CommandResult {
   return { ok: true, actions: [{ type: 'SET_PART_INSTRUMENT', partId, instrument }] }
+}
+
+export function removePart(partId: string): CommandResult {
+  return { ok: true, actions: [{ type: 'REMOVE_PART', partId }] }
 }

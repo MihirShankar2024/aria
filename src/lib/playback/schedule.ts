@@ -33,7 +33,14 @@ export interface ScheduledHead {
 
 export interface SoundingSchedule {
   heads: ScheduledHead[]
-  totalSec: number     // barline-aligned length of the whole piece
+  /** Barline-aligned end of the LAST measure holding any event (note or rest). Empty measures past
+   *  that point are grid, not music, so playback must not run through them. 0 for an empty score. */
+  totalSec: number
+}
+
+/** True when any part has an event (note or rest) written anywhere — i.e. there is something to play. */
+export function hasSoundingContent(score: Score): boolean {
+  return score.parts.some(p => p.measures.some(m => m.notes.length > 0))
 }
 
 function eventDurationSeconds(event: NoteEvent, tempo: number, tuplets?: Tuplet[]): number {
@@ -70,6 +77,7 @@ export function buildSoundingSchedule(score: Score, opts?: { includeNoteIds?: Se
     interface Onset { noteId: string; pitchId: string; voice: VoiceNumber; midi: number; time: number; duration: number; measureNumber: number; articulations: ArticulationType[]; dynamic: number }
     const onsets: Onset[] = []
     let absTime = 0
+    let contentEnd = 0
     for (let mIdx = 0; mIdx < measureCount; mIdx++) {
       // parts[0]'s overrides drive the barline grid so all parts stay aligned (shared time sig).
       const timeSig = effectiveTimeSigAt(score.parts[0]?.measures ?? [], mIdx, score.globalTimeSig)
@@ -79,6 +87,7 @@ export function buildSoundingSchedule(score: Score, opts?: { includeNoteIds?: Se
       const measureDuration = measureCapacity(timeSig) * (60 / tempo)
       const measureStart = absTime
       if (measure && measure.notes.length > 0) {
+        contentEnd = measureStart + measureDuration
         for (const voice of [1, 2] as const) {
           const voiceNotes = measure.notes.filter(e => e.voice === voice)
           if (voiceNotes.length === 0) continue
@@ -129,7 +138,7 @@ export function buildSoundingSchedule(score: Score, opts?: { includeNoteIds?: Se
       })
     }
 
-    totalSec = Math.max(totalSec, absTime)
+    totalSec = Math.max(totalSec, contentEnd)
   }
 
   return { heads: allHeads, totalSec }

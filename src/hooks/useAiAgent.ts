@@ -9,6 +9,7 @@ import { scoreForAi, projectMeasureById, type AiSelection } from '../lib/ai/seri
 import { AI_TOOLS } from '../lib/ai/tools'
 import { executeToolCall } from '../lib/ai/executor'
 import { routeModel } from '../lib/ai/router'
+import { describeActivity } from '../lib/ai/activity'
 
 // Round-trips per prompt. Packed prompts (many edits + an analysis read) can need a lot of steps;
 // too low silently truncates the work. Batching independent edits as parallel tool calls (taught in
@@ -31,6 +32,7 @@ export interface UiTurn {
   id: string
   role: 'user' | 'assistant'
   text?: string
+  activity?: string                          // live ticker while working (see lib/ai/activity.ts)
   status?: 'working' | 'done' | 'error'
   staged?: { actions: ScoreAction[] }       // edits proposed this turn, awaiting approve
   applied?: 'approved' | 'rejected'
@@ -82,6 +84,9 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
   // Cross-prompt model memory: compact TEXT-only prior turns (prompt + final summary).
   const historyRef = useRef<Anthropic.Messages.MessageParam[]>([])
   const cancelledRef = useRef(false)
+  // Aborts the in-flight relay request so Stop takes effect immediately instead of after the current
+  // hop finishes generating.
+  const abortRef = useRef<AbortController | null>(null)
   // Resolver for the awaited askUser answer (set while a question is open).
   const answerResolverRef = useRef<((answer: string) => void) | null>(null)
 
@@ -93,6 +98,8 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     setError(null)
     setPending(true)
     cancelledRef.current = false
+    const controller = new AbortController()
+    abortRef.current = controller
     if (selection.measureNumbers.length) focusRef.current = selection.measureNumbers
 
     // Pick model + thinking ONCE per prompt and keep it for the whole tool loop (switching model
@@ -100,7 +107,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     const route = routeModel(prompt, deep)
 
     const asstId = newTurnId()
-    setTurns(ts => [...ts, { id: newTurnId(), role: 'user', text: prompt }, { id: asstId, role: 'assistant', status: 'working' }])
+    setTurns(ts => [...ts, { id: newTurnId(), role: 'user', text: prompt }, { id: asstId, role: 'assistant', status: 'working', activity: 'Reading the score' }])
 
     const system: Anthropic.Messages.TextBlockParam[] = [
       { type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } },
@@ -124,24 +131,26 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     try {
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         if (cancelledRef.current) break
-        // Stream this iteration's visible text into the turn as it arrives (perceived speed). The
-        // buffer is per-iteration; prior iterations' summary stays pinned via finalText.
-        let liveText = ''
+        // Deliberately NOT streaming text deltas into the turn. A message's text always precedes its
+        // tool_use blocks, so live rendering can't tell an answer from mid-work narration ("that bar's
+        // full, let me try…") — by the time the tool calls reveal it was chatter, it's already on
+        // screen. The loop discards that text anyway (see the finalText gate below), so showing it
+        // means watching drafts destined for the bin. The `activity` ticker fills the space instead.
         const t0 = performance.now()
         const res = await fetchClaude(
           { model: route.model, max_tokens: 8000, thinking: route.thinking, system, messages: withRollingCache(messages), tools: AI_TOOLS },
-          delta => {
-            if (cancelledRef.current) return
-            liveText += delta
-            patchTurn(asstId, { text: (finalText ? finalText + '\n' : '') + liveText })
-          },
+          undefined,
+          controller.signal,
         )
         setCacheHit(res.usage?.cache_read_input_tokens ?? null)
         lastStop = res.stop_reason
         messages.push({ role: 'assistant', content: res.content as Anthropic.Messages.ContentBlockParam[] })
 
         const iterText = res.content.filter((b): b is Anthropic.Messages.TextBlock => b.type === 'text').map(b => b.text).join('\n').trim()
-        if (iterText) finalText = iterText   // last non-empty text block = the wrap-up summary
+        // Only the FINAL message's text is the answer. A message that stops on 'tool_use' is still
+        // mid-work, so its prose is narration — drop it rather than let it reach the UI. This is the
+        // loop's own break condition (below), so "final" needs no separate inference.
+        if (iterText && res.stop_reason !== 'tool_use') finalText = iterText
 
         const toolResults: Anthropic.Messages.ContentBlockParam[] = []
         let stagedThisIter = false
@@ -197,10 +206,15 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
         }
 
         // Stream progress into the turn as the model works: a fresh snapshot of the edits so far
-        // (new identity → previewActions memo recomputes → the score repaints purple live) plus the
-        // latest narration. Stays 'working' so the Accept/Cancel buttons don't show until we finish.
-        if (stagedThisIter || iterText) {
-          patchTurn(asstId, { staged: stagedActions.length ? { actions: [...stagedActions] } : undefined, text: finalText || undefined })
+        // (new identity → previewActions memo recomputes → the score repaints purple live) plus a
+        // ticker line derived from the calls just executed. Set AFTER execution, so it persists
+        // through the next message's generation and the line is never empty.
+        // Stays 'working' so the Accept/Cancel buttons don't show until we finish.
+        if (orderedBlocks.length || stagedThisIter) {
+          patchTurn(asstId, {
+            staged: stagedActions.length ? { actions: [...stagedActions] } : undefined,
+            activity: describeActivity(orderedBlocks, working),
+          })
         }
 
         if (cancelledRef.current) break
@@ -211,8 +225,13 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
         break
       }
 
+      // Cancelling a parked question (or between hops) breaks the loop without an abort, so this path
+      // also has to report a stop rather than claim the work finished.
       const stagedEdit = stagedActions.length ? { actions: stagedActions } : undefined
-      patchTurn(asstId, { status: cancelledRef.current ? 'done' : 'done', text: finalText || (stagedEdit ? 'Made the requested edits.' : ''), staged: stagedEdit, question: undefined })
+      const fallback = cancelledRef.current
+        ? (stagedEdit ? 'Stopped — here’s what I had so far.' : 'Stopped.')
+        : (stagedEdit ? 'Made the requested edits.' : '')
+      patchTurn(asstId, { status: 'done', text: finalText || fallback, staged: stagedEdit, question: undefined, activity: undefined })
 
       if (lastStop === 'refusal') setError('Claude declined this request.')
       else if (lastStop === 'max_tokens') setError('The response was cut off (max tokens). Try a smaller request.')
@@ -224,9 +243,23 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
         { role: 'assistant', content: finalText || '(made edits)' } as Anthropic.Messages.MessageParam,
       ].slice(-6)
     } catch (err) {
-      patchTurn(asstId, { status: 'error', text: err instanceof Error ? err.message : 'Something went wrong.' })
-      setError(err instanceof Error ? err.message : 'Unknown error')
+      // Stop aborts the in-flight request, which surfaces here as an AbortError. That's a user action,
+      // not a failure: keep the edits already staged so they can still be approved, and show no error.
+      if (cancelledRef.current) {
+        const stagedEdit = stagedActions.length ? { actions: stagedActions } : undefined
+        patchTurn(asstId, {
+          status: 'done',
+          text: finalText || (stagedEdit ? 'Stopped — here’s what I had so far.' : 'Stopped.'),
+          staged: stagedEdit,
+          question: undefined,
+          activity: undefined,
+        })
+      } else {
+        patchTurn(asstId, { status: 'error', text: err instanceof Error ? err.message : 'Something went wrong.', activity: undefined })
+        setError(err instanceof Error ? err.message : 'Unknown error')
+      }
     } finally {
+      abortRef.current = null
       answerResolverRef.current = null
       setPending(false)
     }
@@ -240,6 +273,10 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
 
   const cancel = useCallback(() => {
     cancelledRef.current = true
+    // Kill the in-flight request. Without this the loop stays parked on `await fetchClaude` until the
+    // current hop finishes generating (seconds on a long message), so Stop looks like it does nothing.
+    abortRef.current?.abort()
+    abortRef.current = null
     answerResolverRef.current?.('(cancelled)')   // unblock a parked question
     answerResolverRef.current = null
   }, [])

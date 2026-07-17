@@ -63,11 +63,14 @@ export function xAtTimeSmooth(points: PlaybackTimelinePoint[], t: number): numbe
  */
 export function buildPlaybackTimeline(score: Score, layout: PlaybackLayout): PlaybackTimelinePoint[] {
   const part = score.parts[0]
-  if (!part) return [{ time: 0, x: 0 }]
+  if (!part) return []
 
   const noteById = new Map(layout.notes.map(n => [n.id, n]))
   const measureCount = Math.max(...score.parts.map(p => p.measures.length))
-  const points: PlaybackTimelinePoint[] = [{ time: 0, x: 0 }]
+  // No seed point at x=0: the first onset is already at time 0, and a seed there would park the
+  // cursor at the card's left edge (left of the clef) for the opening frame, then snap it forward
+  // to the first notehead. The first real point IS the start.
+  const points: PlaybackTimelinePoint[] = []
   let absTime = 0
 
   for (let mIdx = 0; mIdx < measureCount; mIdx++) {
@@ -76,7 +79,9 @@ export function buildPlaybackTimeline(score: Score, layout: PlaybackLayout): Pla
     const measureNum = measure?.number ?? (mIdx + 1)
     const tempo = getEffectiveTempo(score, measureNum)
     const measureGeom = layout.measures[mIdx]
-    const fallbackX = measureGeom?.x ?? 0
+    // For a measure with nothing engraved, sit where a note would be (past the clef/key/time sig)
+    // rather than on the barline, so entering an empty bar doesn't lurch the cursor backwards.
+    const fallbackX = measureGeom?.noteStartX ?? measureGeom?.x ?? 0
 
     // Quarter-note beats per bar (NOT timeSig.beats — that's the numerator, eighths in 6/8).
     const measureDuration = measureCapacity(timeSig) * (60 / tempo)

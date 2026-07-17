@@ -19,6 +19,25 @@ export interface AiPromptBoxProps {
 }
 
 /**
+ * The assistant's answer, faded in word by word. Aria's prose is withheld until its final message
+ * (mid-work narration never reaches the UI — see useAiAgent), so a summary would otherwise pop in
+ * as a finished block; this restores the sense of it arriving without showing any drafts. Only the
+ * newest turn animates, so reopening the panel doesn't shimmer the whole transcript.
+ */
+function RevealText({ text, animate }: { text: string; animate: boolean }) {
+  if (!animate) return <>{text}</>
+  return (
+    <>
+      {text.split(/(\s+)/).map((word, i) => (
+        <motion.span key={i} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.01, duration: 0.18 }}>
+          {word}
+        </motion.span>
+      ))}
+    </>
+  )
+}
+
+/**
  * Floating chat panel for Aria (bottom-right). Shows the full transcript, an inline staged-diff
  * Approve/Reject, and inline question boxes from the askUser tool. Opaque violet background so it
  * stays readable over white staff backgrounds. Collapses to the "Ask Aria" pill.
@@ -32,6 +51,9 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove
   const scrollRef = useRef<HTMLDivElement>(null)
 
   const hasOpenQuestion = turns.some(t => t.question)
+  // Only the newest assistant turn reveals word-by-word; older ones render plainly so scrolling or
+  // reopening the panel doesn't re-animate the whole transcript.
+  const lastAssistantId = turns.filter(t => t.role === 'assistant').at(-1)?.id
 
   useEffect(() => { if (open) taRef.current?.focus() }, [open])
   useEffect(() => {
@@ -96,11 +118,23 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onApprove
                 <div key={t.id} className="flex flex-col gap-1.5">
                   {t.status === 'working' && !t.question && (
                     <div className="flex items-center gap-2 text-[12.5px] text-white/45">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Aria is working…
-                      {onCancel && <button onClick={onCancel} title="Stop" className="ml-1 flex items-center gap-1 rounded-md border border-white/15 px-1.5 py-0.5 text-[11px] text-white/55 hover:text-white"><Square className="h-2.5 w-2.5" /> Stop</button>}
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      {/* Derived from the tool calls, not from model prose — see lib/ai/activity.ts. */}
+                      <AnimatePresence mode="wait" initial={false}>
+                        <motion.span
+                          key={t.activity}
+                          initial={{ opacity: 0, y: 3 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -3 }}
+                          transition={{ duration: 0.15 }}
+                        >
+                          {t.activity ?? 'Aria is working'}…
+                        </motion.span>
+                      </AnimatePresence>
+                      {onCancel && <button onClick={onCancel} title="Stop" className="ml-auto flex shrink-0 items-center gap-1 rounded-md border border-white/15 px-1.5 py-0.5 text-[11px] text-white/55 hover:text-white"><Square className="h-2.5 w-2.5" /> Stop</button>}
                     </div>
                   )}
-                  {t.text && <div className="text-[12.5px] leading-relaxed text-white/80">{t.text}</div>}
+                  {t.text && <div className="text-[12.5px] leading-relaxed text-white/80"><RevealText text={t.text} animate={t.id === lastAssistantId} /></div>}
                   {t.status === 'error' && !t.text && <div className="text-[12.5px] text-red-300/80">Something went wrong.</div>}
 
                   {t.question && onAnswer && <QuestionBox question={t.question} onAnswer={onAnswer} />}

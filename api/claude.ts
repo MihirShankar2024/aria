@@ -58,7 +58,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     })
     // Only surface visible text to the UI (not thinking deltas), matching prior behavior.
     stream.on('text', (delta: string) => send({ type: 'text', text: delta }))
+    // The client aborts this request when the user hits Stop. Nothing is listening once that happens,
+    // so stop the upstream generation too — otherwise it runs to completion and bills for output no
+    // one will ever see. `close` also fires on the normal path (right after res.end()), hence the
+    // flag: only a close BEFORE the message is done means the client actually went away.
+    let finished = false
+    res.on('close', () => { if (!finished) stream.abort() })
     const response = await stream.finalMessage()
+    finished = true
 
     send({
       type: 'done',
@@ -69,6 +76,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     })
     res.end()
   } catch (err) {
+    // A client-side Stop aborts the stream, which lands here. The socket is already gone and the user
+    // knows they cancelled — writing to it would only risk an EPIPE on a dead connection.
+    if (req.destroyed) return
     const message = err instanceof Error ? err.message : 'Unknown error'
     // If headers are already flushed we can't change the status; deliver the error on the stream.
     if (res.headersSent) send({ type: 'error', error: message })

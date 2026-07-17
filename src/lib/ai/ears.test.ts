@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { Score, Part, Measure, Note, Pitch, VoiceNumber, Duration } from '../../types/score'
-import { buildSoundingSchedule } from '../playback/schedule'
+import { buildSoundingSchedule, hasSoundingContent } from '../playback/schedule'
 import { analyzeHarmony, findDissonances, getSoundingTimeline, checkVoiceLeading } from './analysis'
 
 let c = 0
@@ -35,6 +35,18 @@ describe('buildSoundingSchedule', () => {
     const s = score([measure(1, [note('quarter', 1, pitch('F', 4, 'sharp'))])])
     const { heads } = buildSoundingSchedule(s)
     expect(heads[0].midi).toBe(66)   // F#4
+  })
+
+  it('ends at the last written measure, not the end of the empty grid', () => {
+    const s = score([measure(1, [note('quarter', 1, pitch('C', 4))]), measure(2, []), measure(3, [])])
+    expect(buildSoundingSchedule(s).totalSec).toBeCloseTo(4)   // one 4/4 bar at 60bpm
+    expect(hasSoundingContent(s)).toBe(true)
+  })
+
+  it('reports zero length for a score of only empty measures', () => {
+    const s = score([measure(1, []), measure(2, [])])
+    expect(buildSoundingSchedule(s).totalSec).toBe(0)
+    expect(hasSoundingContent(s)).toBe(false)
   })
 })
 

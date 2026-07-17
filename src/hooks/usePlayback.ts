@@ -2,6 +2,7 @@ import { useState, useCallback, useRef } from 'react'
 import type { Score } from '../types/score'
 import type { PlaybackStatus } from '../types/audio'
 import { buildAndPlayScore, pausePlayback, resumePlayback, stopPlayback } from '../lib/audio/playback'
+import { hasSoundingContent } from '../lib/playback/schedule'
 
 export function usePlayback() {
   const [status, setStatus] = useState<PlaybackStatus>('stopped')
@@ -18,6 +19,9 @@ export function usePlayback() {
       set('playing')
       return
     }
+    // An empty score has nothing to track, so stay 'stopped' rather than flashing 'playing' —
+    // that status is what mounts the comet and arms auto-scroll.
+    if (!hasSoundingContent(score)) return
     set('playing')
     await buildAndPlayScore(score, () => set('stopped'), selectedNoteIds, partVolumes)
   }, [set])

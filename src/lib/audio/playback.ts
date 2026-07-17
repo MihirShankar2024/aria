@@ -8,6 +8,15 @@ import { buildSoundingSchedule } from '../playback/schedule'
 let activeSamplers: Tone.Sampler[] = []
 
 export async function buildAndPlayScore(score: Score, onStop?: () => void, selectedNoteIds?: Set<string>, partVolumes?: Record<string, number>): Promise<void> {
+  // The sounding schedule (resolved pitch + timing + tie-merge) is pure data, shared with the
+  // AI's analysis "ears". Playback just triggers it. The selection filter is applied inside,
+  // before tie-merge. `totalSec` stops at the last written event, so trailing empty measures
+  // are never played through.
+  const { heads, totalSec } = buildSoundingSchedule(score, { includeNoteIds: selectedNoteIds })
+  // Nothing written anywhere: never start the transport, so the playhead can't run (and
+  // auto-scroll) over an empty grid.
+  if (totalSec <= 0) { onStop?.(); return }
+
   await Tone.start()
   const transport = Tone.getTransport()
   transport.cancel()
@@ -23,11 +32,6 @@ export async function buildAndPlayScore(score: Score, onStop?: () => void, selec
   )
   activeSamplers = parts.map(p => p.sampler)
   const samplerByPart = new Map(parts.map(p => [p.part.id, p.sampler]))
-
-  // The sounding schedule (resolved pitch + timing + tie-merge) is now pure data, shared with the
-  // AI's analysis "ears". Playback just triggers it. The selection filter is applied inside, before
-  // tie-merge, exactly as before.
-  const { heads, totalSec } = buildSoundingSchedule(score, { includeNoteIds: selectedNoteIds })
 
   for (const head of heads) {
     const sampler = samplerByPart.get(head.partId)

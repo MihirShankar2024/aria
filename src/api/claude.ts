@@ -5,15 +5,21 @@ import type { AiRelayRequest, AiRelayResponse } from '../types/api'
  * as the model generates it (live chat rendering); the returned promise resolves from the terminal
  * `done` frame, which carries the full structured message (tool_use/thinking blocks, stop_reason,
  * usage) the caller's agent loop needs. The caller owns the loop (tool execution + re-posting).
+ *
+ * `signal` aborts the request mid-generation — without it, a caller that wants to stop can only set
+ * a flag and wait out the rest of the hop (many seconds on a long message), so the Stop button reads
+ * as broken. Aborting also closes the connection, which lets the relay stop the upstream generation.
  */
 export async function fetchClaude(
   request: AiRelayRequest,
   onText?: (delta: string) => void,
+  signal?: AbortSignal,
 ): Promise<AiRelayResponse> {
   const res = await fetch('/api/claude', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
+    signal,
   })
   if (!res.ok || !res.body) {
     const text = await res.text()

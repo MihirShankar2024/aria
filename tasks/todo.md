@@ -169,3 +169,343 @@ All tasks landed. `tsc --noEmit` clean; 48 tests pass (8 new in `transposeForAi.
   analysis "ears" flagged as concert/sounding. tools.ts pitchSpace + analysis descriptions updated;
   `pitchSpace` added to removeChordNote/placeTupletNote schemas.
 - Not yet done: live browser QA of the AI path (needs `vercel dev` + ANTHROPIC_API_KEY).
+
+## Rest-rule safeguard against AI edit/revert/retry
+
+Problem: the AI could leave a bar with non-canonical rests if it made a change, reverted it, then
+retried. Two independent causes — a dissolving tuplet permanently escaping normalization, and the
+reducer silently dropping edits the command layer had already reported `ok:true`.
+
+- [x] `settleMeasure` chokepoint in scoreReducer (prune BEFORE normalize; every mutating case ends
+      here, incl. REMOVE_TUPLET and PLACE_TUPLET_NOTE which previously had no normalization at all).
+- [x] `normalizeRestsByVoice` + `findRestViolations` + `measureRestsAreCanonical` in lib/rests, so
+      the enforcer and the checker share one implementation of the exemption + the rules.
+- [x] `NORMALIZE_MEASURE` action + `lib/ai/restGuard`: touched bars re-checked after every tool call
+      and again before the batch becomes approvable; repairs ride inside the staged batch.
+- [x] `no_effect` reporting in useAiAgent when immer shows the reducer changed nothing.
+- [x] Pre-splice feasibility guard in PLACE_TUPLET_NOTE (an oversized note used to strand orphan
+      placeholder rests in the bar).
+- [x] Rest/tuplet ids made reproducible (`<measureId>:v<voice>:r<offset>`, `<noteId>:ph<k>`,
+      `tup:<memberIds>`) — they were `crypto.randomUUID()`, so the three staged replays disagreed and
+      a rest the model targeted silently no-opped on approve.
+
+### Review (done)
+106 tests pass (`src/lib/rests.test.ts` new, 25 cases against the spec's rest table; 5 new reducer
+tests). `tsc --noEmit` clean, `vite build` clean, no new lint errors. Each regression test was
+verified to FAIL against the pre-fix code before being kept.
+- Not yet done: live browser QA of the AI path (needs `vercel dev` + ANTHROPIC_API_KEY).
+
+---
+
+# Scrubable playback cursor
+
+The playhead was a playback-only visual (mounted only while sounding, position read straight off the
+Tone transport, click-through overlay) and playback could only ever start at bar 1. It is now a
+persistent, draggable transport position.
+
+Locked with the user: snap to nearest onset; dragging while playing keeps playing from the drop
+point; only the gutter lanes between tracks are click/drag targets (staff clicks stay note entry);
+Play/Pause toggle + Back-to-start; reaching the end stops parked at the first note (no loop); a
+selection behaves as the whole piece (its own domain, home, and end).
+
+- [x] `timeline.ts`: `timeAtX` (inverse of `xAtTimeSmooth`) + `snapToOnset`, the one snap primitive.
+- [x] `playback.ts`: `offsetSec` on `buildAndPlayScore`, `seekTo`, `getTransportSec`; the end
+      callback is now scheduled at an ABSOLUTE time (was `+totalSec`, which a seek would misplace)
+      and stops at the last selected note when a selection is playing.
+- [x] `usePlayback`: owns the cursor. Playing → transport; otherwise → `cursorRef`; `getPositionSec`
+      hides the difference. Adds seek + a scrub lifecycle (silence during drag, resume on drop).
+      `PlaybackStatus` collapsed to `'playing' | 'paused'` — nothing is ever "stopped" now.
+- [x] `usePlaybackScroll`: owns the seek domain (it owns the timeline). Snap points = the engraved
+      timeline clipped to [first note, last note], or the selection's onsets. Also `timeAtContentX`,
+      `contentXAtTime`, `revealCursor`.
+- [x] `PlaybackComet`: mounts whenever there's sounding content; per-lane hit strip + orb grab area
+      are the only pointer-enabled parts of the overlay; window-level drag; dimmed when parked.
+- [x] `PlaybackBar`: Play/Pause toggle + Back-to-start (Stop removed).
+
+### Review (done)
+`tsc -b`, `vite build`, 106 tests, lint all clean (lint back to the pre-existing baseline of 19
+errors in ScoreEditor; 0 in the new/changed playback files). Verified in a real browser: cursor
+absent on an empty score and parked exactly on the first notehead once a note exists; click and drag
+both snap to the nearest onset; drag while playing stays silent then resumes advancing from the drop
+point; pause holds; end-of-score parks back at the first note; staff clicks still place notes without
+moving the cursor; two tracks get a lane in the gutter with tracking lines through both staves.
+
+Two bugs found and fixed during verification:
+- Home was the leading EMPTY bar's placeholder point, not the first note — the domain now starts at
+  the first sounding onset.
+- Pausing inside the final note rewound the cursor to the start: the clamp used the last ONSET as
+  the domain end, so anything past it read as out of range. The domain now ends where the music
+  stops sounding.
+
+---
+
+# System layout — shared rhythmic columns + shared note-start across parts
+
+Notes at the same beat do not line up vertically across parts. `computeSystemStaveWidths`
+(renderer.ts:242) already equalises outer stave widths, so BARLINES align — but everything inside a
+measure drifts. Two independent causes.
+
+**Cause A — each staff's note area starts at a different x.** Every part builds its own `Stave` and
+adds its own clef/key/time sig (renderer.ts:941, :1141), so `getNoteStartX()` differs per staff.
+`StaffCanvas:340` transposes the key signature per instrument for display, so a Bb trumpet shows two
+more sharps than the flute above it — ~20px — shifting that staff's whole note area right.
+
+**Cause B — no shared rhythmic columns.** `formatDrawCollect` runs `new Formatter().joinVoices(...)
+.format(...)` PER STAFF (renderer.ts:704). VexFlow assigns x from TickContexts built only from the
+voices handed to that Formatter, so two staves get unrelated coordinates. Worse: the single-voice
+branch uses VexFlow's duration-weighted native spacing while the multi-voice branch uses
+`applyOnsetProportionalLayout` (renderer.ts:636) which is LINEAR in time — so two staves with
+identical rhythms still disagree if one has two voices.
+
+Every mature engraver solves this the same way: the layout unit is the SYSTEM, and the atomic
+horizontal unit is a time-keyed COLUMN shared by all staves (MuseScore `Segment`s, LilyPond's
+`Spacing_spanner` implementing Gourlay's spring-and-rod model, Finale's beat chart, Verovio
+`Alignment`s). Aria's unit is currently the part.
+
+**Key unlock:** `formatWidth = stave.getNoteEndX() - stave.getNoteStartX() - NOTE_PAD`
+(renderer.ts:696). Stave widths are already system-shared, so once `noteStartX` is ALSO shared,
+`formatWidth` is identical on every staff — one table of px offsets can then serve every staff.
+Cause A must be fixed first; it is what makes Cause B tractable.
+
+Decisions locked with user: ONE code path (every measure through the column engine — single-voice,
+multi-voice, single-part, grand staff, scratch renders); duration-weighted `gap^0.6` spacing, not
+linear; `buildPlaybackTimeline` rebuilt on the column table in the same change.
+
+### Invariants — must not regress
+- `MeasureGeometry.x`/`.width` unchanged → `getMeasureIndexAtX`, manual annotation anchoring
+  (`x - g.x`) and measure hit-testing untouched.
+- Pitch resolution is Y-only (`hitTest.ts`) — immune by construction.
+- `xAtTimeSmooth`/`timeAtX`/`snapToOnset` keep exact current semantics; only POINT CONSTRUCTION
+  changes. Their timeline.test.ts assertions must pass unmodified.
+- Playback scheduling (`schedule.ts`, `audio/playback.ts`, `usePlayback.ts`) is pure time-domain and
+  is not touched at all.
+- `PlaybackComet` / `useScrollSync` need no changes — one `screenX` across synced scrollers stays
+  correct, and becomes MORE correct.
+- Ordering-based logic (`gapAtX` paste index, marquee select, tie endpoint pick) survives any x shift.
+
+## 1. Exact rational onsets  [SMALL]
+
+`buildMeasure` accumulates onsets as FLOATS (renderer.ts:611-616): `acc += eventBeats(...)`.
+Three triplet quarters give 0, 0.333…, 0.666… with drift; `applyOnsetProportionalLayout` papers over
+it by rounding to 1e-6. Cross-PART onset matching cannot rely on that. Exact machinery already exists
+and is unused by the renderer: `eventBeatsR` (beats.ts:96) and `measureCapacityR` (beats.ts:116).
+
+- [x] `rational.ts`: add `cmp(a,b)` (`a.num*b.den - b.num*a.den`) and `key(a)` (`${num}/${den}`).
+      `r()` reduces and forces a positive denominator, so the key is canonical.
+- [x] `BuiltMeasure.onsets: number[]` → `Rational[]`; `capacityBeats: number` → `capacity: Rational`.
+      `EMPTY_BUILT` is a shared module-level singleton — never mutate.
+- [x] `applyOnsetProportionalLayout` groups by `key(onset)` instead of `Math.round(o*1e6)/1e6`.
+
+No visual change — existing rendering must look identical.
+
+## 2. `src/lib/vexflow/columns.ts` — the column engine  [MEDIUM]
+
+renderer.ts is untestable in Node (takes an `HTMLElement`); the spacing maths needs only VexFlow glyph
+metrics. Headless VexFlow measurement is already proven — `accidentalAwareMinWidth` calls
+`new Formatter().format(voices, vexMin)` with no rendering context (renderer.ts:168).
+
+```ts
+interface ColumnExtent { onset: Rational; accLeft: number; rightExt: number }
+interface Column       { onset: Rational; dx: number }   // dx = px from the shared noteStartX
+interface MeasureColumns { columns: Column[]; capacity: Rational; minWidth: number }
+function buildColumns(perPartExtents: ColumnExtent[][], capacity: Rational, noteAreaWidth: number): MeasureColumns
+```
+
+1. UNION every part's every voice's extents into `Map<key(onset), ColumnExtent>`, merging by max of
+   `accLeft` and of `rightExt`. Sort with `cmp`.
+2. GAPS `gap_i = sub(onset_{i+1}, onset_i)`; last column's gap runs to `capacity`.
+3. NATURAL WIDTHS `w_i = toFloat(gap_i) ** SPACING_EXPONENT`, `SPACING_EXPONENT = 0.6` (named,
+   tunable). The Gourlay curve: a half note gets ~2x a 16th, not 8x.
+4. RODS `rod_i = rightExt_i + ACC_GAP + accLeft_{i+1}`; final rod is `rightExt_last` as a trailing
+   allowance. `leftPad = accLeft_0`.
+5. `minWidth = leftPad + Σ rod_i` — replaces `accidentalAwareMinWidth` (renderer.ts:164), which walks
+   `realNotes` in voice-1-then-voice-2 order and sums both voices SERIALLY (a real over-estimate when
+   voices share onsets). The column form is correct AND automatically large enough for the cross-part
+   union (part A whole note + part B sixteenths sizes the measure for B's rods).
+6. SOLVE (spring-and-rod): allocate `d_i = usable * w_i / Σw` where `usable = noteAreaWidth - leftPad`;
+   pin any `d_i < rod_i` as rod-bound; redistribute the remainder proportionally among free columns;
+   iterate until stable (≤4 passes, monotonic). Emit cumulative `dx` starting at `leftPad`.
+
+- [x] `columns.ts` + `columns.test.ts`: same onset ⇒ same dx regardless of contributing part; triplets
+      vs straight eighths without an LCM; cross-part union sizes for the densest part; `gap^0.6`
+      distribution; rod clamping under a tight width; monotonic non-decreasing dx.
+
+## 3. Cause A — shared note-start  [MEDIUM]
+
+Staves live in DIFFERENT SVGs (one StaffCanvas per part), so the max cannot be measured at draw time.
+It goes in the existing system-layout pass, which already builds throwaway `StaveNote`s.
+
+- [x] Extract the inline decoration block (renderer.ts:943-970) into `decorateStave(stave, {isFirst,
+      clef, effKeySig, prevKeySig, effTimeSig, prevTimeSig})` returning `{keySigAdded, timeSigAdded}`.
+      Draw pass keeps `decorGeometry` pushes + `markStavePreview` in the caller, driven by those flags.
+- [x] `measureNoteStartOffset(...)`: throwaway `new Stave(0,0,W, STAVE_OPTIONS)`, `decorateStave(...)`,
+      return `getNoteStartX()`. VERIFIED headless-safe: `getNoteStartX`/`setNoteStartX`/`getNoteEndX`
+      each call `format()` if unformatted, and `Stave.format()` is pure glyph-metric arithmetic with
+      no render context. The probe MUST use the same `spacingBetweenLinesPx: 14` as the draw pass —
+      signature glyph widths scale with line spacing — so constant-ize it as `STAVE_OPTIONS` and use
+      it at every `new Stave(...)` site.
+- [x] LOAD-BEARING, found during planning: `ScoreEditor:748-754` passes `displayScore.globalKeySig`
+      (CONCERT) and does not list `transposedView` (declared at :137) in its deps. Today that is
+      nearly harmless because `decorForMeasure` charges a flat `FIRST_MEASURE_ALLOWANCE` regardless
+      of accidental count. The moment the offset is MEASURED, the layout pass must see exactly the
+      `displayKeySig` each staff actually renders (`transposeKeySigForDisplay(keySig, instrument)`,
+      StaffCanvas:340). So `computeSystemLayout` cannot take `Part[]` + one global key — it takes a
+      per-staff descriptor list carrying that staff's display keySig/timeSig/clef, and
+      `transposedView` joins the memo deps. Preview parts must take `previewScore`'s sigs, live parts
+      `score`'s — the current `displayScore` conflation is wrong for both.
+- [x] VexFlow already does this internally: `Stave.formatBegModifiers(staves)` (stave.js:518) max-aligns
+      `noteStartX` across a stave array. Unusable here (our staves live in separate SVGs built by
+      separate React effects and never coexist), but it confirms the approach is idiomatic.
+- [x] The exact identity that makes one shared table work, VERIFIED at note.js:339-344 and
+      metrics.js:132: `getAbsoluteX() = tickContext.getX() + stave.getNoteStartX() + 12`, where 12 is
+      the global `Stave.padding`. So once `noteStartX` and `staveWidth` are shared, absolute x is
+      fully determined by `(measureX, noteStartOffset, column.dx)` — computable WITHOUT rendering,
+      which is what lets the playback timeline drop its dependency on rendered geometry.
+- [x] `noteStartOffsets[i] = max` across all parts.
+- [x] Draw pass: after `decorateStave`, `stave.setNoteStartX(x + noteStartOffsets[idx])` (exists in
+      VexFlow 5, stave.d.ts:42). Modifiers first, then setNoteStartX, then draw — signature glyphs stay
+      put and only the note origin moves, which is the engraving convention.
+- [x] Width safety: `staveWidth[i] = noteAreaWidth[i] + NOTE_PAD +
+      max(decorAllowance[i], noteStartOffsets[i] + POST_DECOR_PAD)` — keeps the generous existing
+      allowances while guaranteeing the note area never shrinks when a real 7-accidental signature
+      exceeds the 130px guess.
+- [x] `decorGeometry` x heuristics (`x + 65`, `x + KEY_CHANGE_ALLOWANCE/2`) left alone — out of scope.
+
+Verify: concert part above a Bb transposing part in a sharp key → first notehead x identical on both.
+
+## 4. Cause B — wire the column engine  [LARGE]
+
+- [x] `computeSystemStaveWidths` → `computeSystemLayout(parts, globalTimeSig, globalKeySig):
+      SystemLayout` returning `{staveWidths, noteStartOffsets, columns}`. It already builds throwaway
+      measures per part (renderer.ts:213); now also harvests `ColumnExtent[]` via `noteExtents` (:149).
+- [x] `applyOnsetProportionalLayout` → `applyColumnLayout(built, columns)`: look each note's column up
+      by `key(onset)` and `getTickContext().setX(column.dx)`. Tick-context x is note-start-relative and
+      note-start is now shared, so equal onsets land at equal ABSOLUTE x across every staff.
+- [x] Delete the `multi` branch in `formatDrawCollect` (:698-705). Voices still format individually
+      first (accidental columns, displaced heads, beams), then every note is pinned by column. Beams,
+      tuplet brackets, glyph nudges, ties and geometry collection all read positions AFTER formatting.
+- [x] Ghost notes (:340-358) no longer influence x. Keep them (voice tick validation / `setStrict(false)`)
+      but confirm they never receive a pinned x and never draw.
+- [x] Grand staff: fold `renderGrandStaff` onto the same engine so treble and bass share columns. Fix
+      the missing collision floor at :1091/:1099 (blends without the `Math.max(..., ceil(min))` that
+      renderStaff:901 and computeSystemStaveWidths:265 both apply).
+- [x] Plumbing: ScoreEditor:748-755 memoizes over `previewScore ? [...score.parts, ...previewScore.parts]
+      : score.parts` — PRESERVE that concatenation so staged AI previews share the same columns.
+      `forcedStaveWidths` → `systemLayout` through `commonCanvasProps` → StaffCanvas/GrandStaffCanvas →
+      `renderStaff`/`renderGrandStaff`.
+- [x] Scratch callers (ghostNote:55, InsertStaff:106, StaffSmokeTest:22) pass no system layout — under
+      the one-path rule they compute a local single-part table via the same `buildColumns`. No fallback.
+
+## 5. Playback timeline on columns  [MEDIUM]
+
+`buildPlaybackTimeline` (timeline.ts:101) reads `score.parts[0]` only (:102) and only that measure's
+primary voice (:132), while `PlaybackComet` draws that one `screenX` through EVERY staff card
+(:187, :307). The column table IS a time→x map, so it replaces both hacks.
+
+- [x] `PlaybackLayout` gains `columns: MeasureColumns[]`, sourced from ScoreEditor's memoized
+      `SystemLayout` (not the canvas callback — measure geometry still comes from the reporting canvas,
+      and `reportsLayout: i === 0` stays valid because `MeasureGeometry` is identical across parts).
+- [x] Per measure walk `columns` instead of `part.measures[mIdx].notes`:
+      `time = measureStart + toFloat(col.onset) * (60/tempo)`, `x = measureGeom.noteStartX + col.dx`.
+- [x] Empty measure keeps its single `fallbackX = noteStartX` point (:121, :144).
+- [x] Deletes the `primaryVoice` selection and the `score.parts[0]` restriction — columns are already a
+      merged, monotonic time axis across all parts and voices, exactly what `xAtTime` needs.
+- [x] `col.dx` is the tick-context anchor = the notehead's LEFT edge, matching the deliberate choice to
+      anchor on `n.x` not `n.cx` (:137-140) so the playhead rides the stem. Semantics preserved.
+- [x] `usePlaybackScroll.ts` / `PlaybackComet.tsx` need no changes; rewrite the now-stale comment at
+      usePlaybackScroll:45-48 ("x comes from part 0…") to describe the column source.
+- [x] `timeline.test.ts` fixtures move to the new input shape; the `xAtTimeSmooth`/`timeAtX`/
+      `snapToOnset` assertions stay untouched.
+
+## 6. Tune and verify  [SMALL]
+
+- [x] Sweep `SPACING_EXPONENT`, `BLEND_FACTOR` (0.35), `SPACING_FACTOR` (1.5) against real scores.
+      These interact differently now: `minWidth` DROPS for multi-voice measures (serial over-estimate
+      gone), so measures may come out narrower at the same constants.
+
+### Risks
+- Spacing changes EVERYWHERE — inherent; you cannot have cross-part alignment while each staff spaces
+  natively. Single-part scores change too. `SPACING_EXPONENT` is the knob.
+- Fixed-px proximity budgets (`CHORD_PROXIMITY_X=20`, `BRUSH_R=15`, `NOTEHEAD_HIT_R=12`,
+  StaffCanvas:31,53,54) get relatively stingier as columns widen — more clicks fall through to
+  `append`. Feel-check in step 6; only scale if it actually degrades.
+- ~~Persisted absolute-px overrides don't rescale.~~ CHECKED AND WRONG: `cp1`/`cp2`
+  (curvePlacement.ts:217-218) are curve HEIGHTS (`cp2 = cp1 + 4`), not x-coordinates, and
+  `accidentalOffset` is a delta applied on top of VexFlow auto placement, so it travels with the
+  note. No persisted-data migration is needed. A hand-arched tie over a respaced span reads slightly
+  flatter or rounder; that is all.
+- Headless `Stave.format()` is an assumption — verify first in step 3; fall back to measuring one
+  hidden stave per measure in a scratch SVG if it needs a context.
+- `InsertStaff:141-150` has its own `nearestNoteAtX` using raw `leftX` with no `ACCIDENTAL_ZONE_WEIGHT`
+  — isolated single-measure render, but re-check after step 4.
+- Auto annotation placement (placement.ts:143-153) anchors on `noteStartX`, so marks shift with the
+  shared value. Cosmetic and more consistent; `placement.test.ts` uses a fabricated fixture.
+
+### Verification
+`npx vitest run` (new `columns.test.ts`, updated `timeline.test.ts`, existing suites green),
+`npx tsc --noEmit`, production build, then end-to-end in a browser:
+1. Cause A — concert part above a Bb transposing part in a sharp key: first noteheads share an x.
+2. Cause B — part A whole note / part B four quarters / part C sixteenths: beats 1-4 line up on all
+   three, measure wide enough for C.
+3. Tuplets — straight eighths against triplets across two parts: beat boundaries align, triplets sit
+   evenly between them, no LCM blowup.
+4. Grand staff — treble and bass with different rhythms align.
+5. Playback — comet tracks through all parts including at columns part 0 lacks; drag-to-scrub and
+   click-to-seek still snap to onsets; auto-scroll keeps up.
+6. Editing — chord/insert click zones, delete brush, marquee select, tie drag, accidental nudge.
+7. AI preview — staged violet notes share columns with live notes (the `previewScore` concatenation).
+
+### Review (done)
+
+`tsc -b`, `vite build`, **139 tests** (up from 106; +33 new across `columns.test.ts` and
+`systemLayout.test.ts`). Lint unchanged at the pre-existing baseline of 84 problems — zero new.
+
+**Verified in a real browser** (Trumpet in Bb + Violin, and Trumpet + Piano grand staff), measuring
+`g.vf-notehead` bounding boxes straight out of the DOM:
+
+| case | result |
+|---|---|
+| Cause A — trumpet key sig 20.92px wide vs violin 0px | first noteheads at 118.48 / 118.56 |
+| Cause B — trumpet 2 halves (beats 0,2) vs violin 4 quarters (beats 0-3) | beat 0 delta 0.08px, beat 2 delta 0.08px |
+| Three staves, two cards — trumpet + piano RH quarters + piano LH halves | all three aligned on beats 0 and 2 |
+| Tuplet — trumpet 3:2 triplet vs violin straight quarters | beat 0 delta **exactly 0.000**; triplet notes fall strictly between the straight beats |
+| Playback | comet at the same x (277.8) on every staff card; no console errors |
+| Density — 8 eighths in a bar | even 53.41px spacing at 11.8px glyph width; no collisions |
+
+The residual 0.08px is the difference between a HOLLOW half notehead's inked bounding box and a
+FILLED quarter notehead's — not a layout offset. Half-against-half measures 118.48 vs 118.48 and
+217.2 vs 217.2, i.e. exactly zero.
+
+### Things found during implementation
+
+1. **`ScoreEditor` was passing the CONCERT key signature to the width pass and omitting
+   `transposedView` from its deps.** Harmless while `decorForMeasure` charged a flat allowance;
+   load-bearing the moment the offset is measured. Fixed by replacing `computeSystemStaveWidths
+   (Part[], ...)` with `buildSystemLayout(StaffSpec[])`, where each spec carries the DISPLAY key
+   signature, and by giving preview parts their own source score's globals instead of the conflated
+   `displayScore`.
+2. **`cp1`/`cp2` are curve HEIGHTS, not x-coordinates** (`cp2 = cp1 + 4`), and `accidentalOffset` is
+   a delta on top of auto placement. The feared persisted-px migration does not exist. Risk dropped.
+3. **`getAbsoluteX() = tickContext.getX() + stave.getNoteStartX() + 12`**, where 12 is the global
+   `Stave.padding` metric (vexflow note.js:339-344, metrics.js:132). This is the identity that makes
+   one shared table work, and it also means absolute x is computable WITHOUT rendering — which is
+   what let `buildPlaybackTimeline` drop its dependency on rendered geometry entirely.
+4. **VexFlow already ships `Stave.formatBegModifiers(staves)`**, which max-aligns `noteStartX` across
+   a stave array. Unusable here (our staves live in separate SVGs from separate React effects and
+   never coexist), but it confirms the approach is idiomatic; we replicate its final step.
+5. **`noteExtents` reports `notePx: 2` under Node** because the music font never loads there. The
+   real render path runs `buildSystemLayout` in the browser, where it is the true 11.8px, so
+   production rods are correct — but unit tests must not assert absolute px from VexFlow metrics.
+6. `buildPlaybackTimeline` now takes bar durations from the column table's own `capacity` rather than
+   re-walking part 0's meter, so a bar can never be timed against one meter while engraved against
+   another.
+
+### Deliberately deferred
+- `FIRST_MEASURE_ALLOWANCE` / `KEY_CHANGE_ALLOWANCE` are still generous upper bounds used alongside
+  the measured offset (`max` of both). Replacing them outright with the measured value would change
+  every width in the app — worth doing, separately.
+- Ghost notes are kept: they no longer influence x, but still fill each Voice's tick total so the
+  isolated per-voice format behaves. Removing them is a clean follow-up.
+- Formatting voices in isolation still skips VexFlow's cross-voice accidental de-collision. That was
+  already true for multi-voice measures; single-voice measures have no cross-voice accidentals, so
+  moving them onto this path introduces no new collision class.

@@ -7,7 +7,7 @@ import { buildSoundingSchedule } from '../playback/schedule'
 // notes still ringing (their envelopes live on the audio clock, not the transport).
 let activeSamplers: Tone.Sampler[] = []
 
-export async function buildAndPlayScore(score: Score, onStop?: () => void, selectedNoteIds?: Set<string>, partVolumes?: Record<string, number>): Promise<void> {
+export async function buildAndPlayScore(score: Score, onStop?: () => void, selectedNoteIds?: Set<string>, partVolumes?: Record<string, number>, offsetSec = 0): Promise<void> {
   // The sounding schedule (resolved pitch + timing + tie-merge) is pure data, shared with the
   // AI's analysis "ears". Playback just triggers it. The selection filter is applied inside,
   // before tie-merge. `totalSec` stops at the last written event, so trailing empty measures
@@ -17,11 +17,18 @@ export async function buildAndPlayScore(score: Score, onStop?: () => void, selec
   // auto-scroll) over an empty grid.
   if (totalSec <= 0) { onStop?.(); return }
 
+  // Playing a selection treats it as the whole piece: it ends after the last selected note rather
+  // than running silently to the end of the score.
+  const endSec = selectedNoteIds?.size
+    ? heads.reduce((end, h) => Math.max(end, h.startSec + h.durSec), 0)
+    : totalSec
+  if (offsetSec >= endSec) { onStop?.(); return }
+
   await Tone.start()
   const transport = Tone.getTransport()
   transport.cancel()
   transport.stop()
-  transport.position = 0
+  transport.seconds = offsetSec
   transport.bpm.value = score.tempo
 
   const parts = await Promise.all(
@@ -50,8 +57,25 @@ export async function buildAndPlayScore(score: Score, onStop?: () => void, selec
     transport.schedule(t => sampler.triggerAttackRelease(head.noteName, head.durSec * durMul, t, velocity), head.startSec)
   }
 
-  transport.scheduleOnce(() => onStop?.(), `+${totalSec}`)
+  // Absolute (not `+endSec`) so the end still lands in the right place after starting at an offset
+  // or seeking mid-flight.
+  transport.scheduleOnce(() => onStop?.(), endSec)
   transport.start()
+}
+
+/**
+ * Move the playhead of an already-scheduled playthrough. Heads sit at absolute transport times, so
+ * jumping in either direction just works; notes whose onset precedes the target are not retriggered,
+ * so anything ringing across the jump is released rather than left hanging.
+ */
+export function seekTo(sec: number): void {
+  Tone.getTransport().seconds = Math.max(0, sec)
+  for (const s of activeSamplers) s.releaseAll()
+}
+
+/** Current transport position in seconds — the playhead while a playthrough is live. */
+export function getTransportSec(): number {
+  return Tone.getTransport().seconds
 }
 
 // Halt playback but keep the playhead position so a later resume continues from

@@ -1,47 +1,90 @@
 import { useCallback, useEffect, useRef } from 'react'
-import * as Tone from 'tone'
 import type { Score } from '../types/score'
 import type { PlaybackStatus } from '../types/audio'
 import type { ScrollSync } from './useScrollSync'
-import { buildPlaybackTimeline, xAtTime, xAtTimeSmooth, type PlaybackLayout } from '../lib/playback/timeline'
-
-export type { PlaybackLayout }
+import { buildPlaybackTimeline, xAtTime, xAtTimeSmooth, timeAtX, snapToOnset, type PlaybackTimelinePoint } from '../lib/playback/timeline'
+import { buildSoundingSchedule } from '../lib/playback/schedule'
+import type { SystemLayout } from '../lib/vexflow/renderer'
 
 const CARD_PAD = 16
 const RIGHT_MARGIN = 48
 const SCROLL_COOLDOWN_MS = 500
 
+export interface PlaybackVisual {
+  contentX: number
+  startX: number
+  pulse: number
+}
+
 interface UsePlaybackScrollOptions {
   scrollSync: ScrollSync
   score: Score
+  /** The engraved system layout — the source of every x in the timeline. */
+  system: SystemLayout
   status: PlaybackStatus
+  /** The live cursor position (transport while playing, parked cursor otherwise). */
+  getPositionSec: () => number
+  /** Selected event ids, if any. A selection scopes the seek domain: the cursor lives among those
+   *  notes only, exactly as if they were the whole piece. */
+  selectedEventIds?: Set<string>
 }
 
-/** Smoothly scroll staves during playback so the playhead stays in view. */
-export function usePlaybackScroll({ scrollSync, score, status }: UsePlaybackScrollOptions) {
-  const layoutRef = useRef<PlaybackLayout | null>(null)
-  const timelineRef = useRef<ReturnType<typeof buildPlaybackTimeline>>([{ time: 0, x: 0 }])
+/**
+ * Owns the time↔x timeline: scrolls the staves so the playhead stays in view during playback, and
+ * serves the coordinate conversions the cursor needs to be dragged (`timeAtContentX`) and drawn
+ * (`getPlaybackVisual`).
+ */
+export function usePlaybackScroll({ scrollSync, score, system, status, getPositionSec, selectedEventIds }: UsePlaybackScrollOptions) {
+  const timelineRef = useRef<PlaybackTimelinePoint[]>([{ time: 0, x: 0 }])
+  // Onsets the cursor may snap to — the full timeline, or just the selection's onsets.
+  const seekPointsRef = useRef<PlaybackTimelinePoint[]>([{ time: 0, x: 0 }])
+  // Where the music stops sounding: the far edge of the cursor's valid range.
+  const domainEndRef = useRef(0)
   const suppressScrollUntil = useRef(0)
 
-  const reportLayout = useCallback((layout: PlaybackLayout) => {
-    const prev = layoutRef.current
-    if (prev?.measures === layout.measures && prev?.notes === layout.notes) return
-    layoutRef.current = layout
-    timelineRef.current = buildPlaybackTimeline(score, layout)
-  }, [score])
+  // Onsets come from the SOUNDING schedule (every part, both voices); x comes from the system's
+  // shared column table, which covers every part's and voice's onsets exactly. Since every staff
+  // places a given beat at the same x, one timeline serves all of them.
+  const rebuild = useCallback(() => {
+    const timeline = buildPlaybackTimeline(score, system)
+    timelineRef.current = timeline
+    const { heads, totalSec } = buildSoundingSchedule(score, selectedEventIds?.size ? { includeNoteIds: selectedEventIds } : undefined)
+    if (heads.length === 0) { seekPointsRef.current = timeline; domainEndRef.current = totalSec; return }
+    // The cursor may sit anywhere up to where the music STOPS — well past the last onset, since
+    // that note is still sounding. (Snapping is a separate question: only onsets are targets.)
+    domainEndRef.current = selectedEventIds?.size
+      ? heads.reduce((end, h) => Math.max(end, h.startSec + h.durSec), 0)
+      : totalSec
 
-  useEffect(() => {
-    if (layoutRef.current) {
-      timelineRef.current = buildPlaybackTimeline(score, layoutRef.current)
+    if (selectedEventIds?.size) {
+      // A selection is the whole piece: the cursor lives on its onsets and nowhere else.
+      const times = [...new Set(heads.map(h => h.startSec))].sort((a, b) => a - b)
+      seekPointsRef.current = times.map(t => ({ time: t, x: xAtTimeSmooth(timeline, t) }))
+      return
     }
-  }, [score])
+    // Otherwise the cursor may sit on any engraved position from the first note to the last —
+    // including empty bars in between, but never the leading or trailing empty grid, which would
+    // park it somewhere nothing ever plays.
+    let first = Infinity
+    let last = 0
+    for (const h of heads) { first = Math.min(first, h.startSec); last = Math.max(last, h.startSec) }
+    const within = timeline.filter(p => p.time >= first - 1e-9 && p.time <= last + 1e-9)
+    seekPointsRef.current = within.length ? within : [{ time: first, x: xAtTimeSmooth(timeline, first) }]
+  }, [score, system, selectedEventIds])
+
+  useEffect(() => { rebuild() }, [rebuild])
+
+  /** Start of the seek domain: the first note, or the first selected note. */
+  const getHomeSec = useCallback(() => seekPointsRef.current[0]?.time ?? 0, [])
+  /** End of the seek domain — where the music stops sounding, not merely the last onset. */
+  const getDomainEndSec = useCallback(() => domainEndRef.current, [])
 
   // Per-frame playhead readout for visual overlays (the comet). Returns the playhead's
   // x in card-content coordinates (same space as the scroll math below) plus a 0–1
   // `pulse` that spikes to 1 on each note onset and decays, so the orb can throb in time.
-  const getPlaybackVisual = useCallback((): { contentX: number; startX: number; pulse: number } | null => {
-    if (!layoutRef.current) return null
-    const t = Tone.getTransport().seconds
+  const getPlaybackVisual = useCallback((): PlaybackVisual | null => {
+    if (!system.measureCount) return null
+    const t = getPositionSec()
     const points = timelineRef.current
     let lastOnset = 0
     for (const p of points) {
@@ -50,10 +93,31 @@ export function usePlaybackScroll({ scrollSync, score, status }: UsePlaybackScro
     }
     return {
       contentX: CARD_PAD + xAtTimeSmooth(points, t),
-      startX: CARD_PAD + (points[0]?.x ?? 0),
+      // The trail starts at the top of the seek domain — the first selected note when a selection
+      // is active, so the elapsed wake measures the same span the transport plays.
+      startX: CARD_PAD + (seekPointsRef.current[0]?.x ?? points[0]?.x ?? 0),
       pulse: Math.exp(-(t - lastOnset) / 0.12),
     }
+  }, [getPositionSec, system])
+
+  /** Card-content x (the coordinate the comet renders at) → nearest onset's transport time. */
+  const timeAtContentX = useCallback((contentX: number): number => {
+    return snapToOnset(seekPointsRef.current, timeAtX(timelineRef.current, contentX - CARD_PAD))
   }, [])
+
+  /** Inverse of the above, for positioning at a known time. */
+  const contentXAtTime = useCallback((t: number): number => CARD_PAD + xAtTimeSmooth(timelineRef.current, t), [])
+
+  /** Scroll the cursor into view after a jump that landed off-screen. */
+  const revealCursor = useCallback((t: number) => {
+    const sc = scrollSync.getPrimaryScroll()
+    if (!sc || sc.scrollWidth <= sc.clientWidth) return
+    const x = contentXAtTime(t)
+    if (x >= sc.scrollLeft + CARD_PAD && x <= sc.scrollLeft + sc.clientWidth - RIGHT_MARGIN) return
+    const target = Math.max(0, Math.min(x - sc.clientWidth / 2, sc.scrollWidth - sc.clientWidth))
+    scrollSync.scrollAllTo(target, true)
+    suppressScrollUntil.current = performance.now() + SCROLL_COOLDOWN_MS
+  }, [scrollSync, contentXAtTime])
 
   useEffect(() => {
     if (status !== 'playing') return
@@ -61,10 +125,9 @@ export function usePlaybackScroll({ scrollSync, score, status }: UsePlaybackScro
     let raf = 0
     const tick = () => {
       const sc = scrollSync.getPrimaryScroll()
-      const layout = layoutRef.current
-      if (sc && layout && sc.scrollWidth > sc.clientWidth) {
+      if (sc && sc.scrollWidth > sc.clientWidth) {
         if (performance.now() >= suppressScrollUntil.current) {
-          const t = Tone.getTransport().seconds
+          const t = getPositionSec()
           const playheadX = CARD_PAD + xAtTime(timelineRef.current, t)
           const viewRight = sc.scrollLeft + sc.clientWidth
 
@@ -80,9 +143,9 @@ export function usePlaybackScroll({ scrollSync, score, status }: UsePlaybackScro
 
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [status, scrollSync, score])
+  }, [status, scrollSync, score, getPositionSec])
 
-  return { reportLayout, getPlaybackVisual }
+  return { getPlaybackVisual, timeAtContentX, contentXAtTime, revealCursor, getHomeSec, getDomainEndSec }
 }
 
 /** Scroll back to the start when beginning a fresh play from a scrolled-away view. */

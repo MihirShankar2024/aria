@@ -1,4 +1,6 @@
-export type PlaybackStatus = 'stopped' | 'playing' | 'paused'
+// The cursor is always parked somewhere, so there is no distinct "stopped" state: not playing
+// means paused at the cursor.
+export type PlaybackStatus = 'playing' | 'paused'
 
 export interface PlaybackState {
   status: PlaybackStatus

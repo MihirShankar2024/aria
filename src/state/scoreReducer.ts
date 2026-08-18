@@ -1,7 +1,7 @@
 import { produce } from 'immer'
 import type { Score, Part, Measure, TimeSig, Pitch, NoteEvent, VoiceNumber, Tuplet, Rest } from '../types/score'
 import type { ScoreAction } from './actions'
-import { normalizeMeasureRests, fillMeasureWithRests } from '../lib/rests'
+import { fillMeasureWithRests, normalizeRestsByVoice } from '../lib/rests'
 import { measureBeatCount, measureCapacity, measureRemainingBeats, noteBeatDuration, effectiveTimeSigAt } from '../lib/beats'
 import { INSTRUMENT_DB } from '../lib/instruments'
 
@@ -44,31 +44,9 @@ function createInheritedMeasures(score: Score, count: number, nextId: () => stri
   })
 }
 
-// Rest canonicalization walks a single linear timeline, so it must run per voice —
-// otherwise it would merge/mis-group rests from two interleaved voices. Each voice's
-// events are normalized independently and the result is re-stamped with its voice
-// (rests created inside `normalizeMeasureRests` default to voice 1). The flat array
-// comes back grouped voice-1-then-voice-2; renderer/ties don't depend on cross-voice
-// order, and within-voice order is preserved.
-function normalizeByVoice(notes: NoteEvent[], ts: TimeSig, tuplets?: Tuplet[]): NoteEvent[] {
-  const out: NoteEvent[] = []
-  const inTuplet = new Set(tuplets?.flatMap(t => t.memberIds) ?? [])
-  for (const v of VOICES) {
-    const ofVoice = notes.filter(n => n.voice === v)
-    if (ofVoice.length === 0) continue
-    // Rest canonicalization assumes a dyadic beat grid, which doesn't hold inside a tuplet.
-    // If this voice carries any tuplet members, leave its events untouched so authored
-    // tuplet content (and its rests) survives and no rest merges across a tuplet boundary.
-    if (ofVoice.some(ev => inTuplet.has(ev.id))) {
-      out.push(...ofVoice)
-      continue
-    }
-    for (const ev of normalizeMeasureRests(ofVoice, ts)) {
-      out.push(ev.voice === v ? ev : { ...ev, voice: v })
-    }
-  }
-  return out
-}
+// Per-voice rest canonicalization lives in lib/rests (`normalizeRestsByVoice`) alongside the rule
+// itself and its assertion counterpart `findRestViolations`, so the enforcer and the checker can
+// never drift apart.
 
 // Swap an id inside every tuplet's member list (a replaced rest/note keeps its tuplet
 // slot rather than dissolving the group). Run before pruneTuplets on replace paths.
@@ -99,22 +77,50 @@ function pruneTuplets(measure: Measure): void {
   measure.tuplets = tuplets.length ? tuplets : undefined
 }
 
+/**
+ * Restore a measure's structural invariants after ANY mutation. This is the single chokepoint
+ * for the rest-grouping invariant (docs/notation-engraving-spec.md § Rest Grouping Rules) —
+ * every reducer case that changes `measure.notes` or `measure.tuplets` ends here, so no code
+ * path (mouse entry, MIDI capture, the AI's staged batch, undo/redo) can leave a bar with
+ * non-canonical rests.
+ *
+ * Prune BEFORE normalizing. `normalizeRestsByVoice` deliberately exempts a voice that carries tuplet
+ * members (the dyadic beat grid doesn't hold inside a tuplet). The old order — normalize, then
+ * prune — meant that when a deletion dropped a tuplet below two members, normalization saw the
+ * doomed tuplet and skipped the voice, and the subsequent prune removed the tuplet with nothing
+ * left to re-run the pass: those rests stayed non-canonical forever. Pruning first dissolves the
+ * tuplet, which un-exempts the voice, so the same call canonicalises it.
+ *
+ * Normalization is duration-invariant, so this never changes what was composed — only how the
+ * silence between it is spelled.
+ */
+function settleMeasure(draft: Score, measure: Measure): void {
+  pruneTuplets(measure)
+  // `measure.id` scopes the rests' reproducible ids — see `makeRest` in lib/rests for why that
+  // matters to the reducer's purity contract.
+  measure.notes = normalizeRestsByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets, measure.id)
+}
+
 // Greedy-decompose a written beat length into rests (largest dyadic value first). Used to
 // re-reserve the unused tail of a tuplet slot that a finer note splits. Tuplet slot lengths are
 // dyadic down to a sixteenth, so this terminates with representable durations.
 const REST_UNITS: [Rest['duration'], number][] = [['whole', 4], ['half', 2], ['quarter', 1], ['eighth', 0.5], ['sixteenth', 0.25]]
-function decomposeRests(beats: number, voice: VoiceNumber): Rest[] {
+// These rests live INSIDE a tuplet, so normalization never re-mints them (tuplet voices are
+// exempt) — their ids are the ones that persist, and the model can target them as `targetRestId`.
+// They must therefore be a pure function of the action, not random: see `makeRest` in lib/rests.
+function decomposeRests(beats: number, voice: VoiceNumber, idPrefix: string): Rest[] {
   const out: Rest[] = []
   let rem = beats
+  let n = 0
   for (const [duration, b] of REST_UNITS) {
-    while (rem >= b - 1e-6) { out.push({ id: crypto.randomUUID(), type: 'rest', duration, dots: 0, voice }); rem -= b }
+    while (rem >= b - 1e-6) { out.push({ id: `${idPrefix}:lo${n++}`, type: 'rest', duration, dots: 0, voice }); rem -= b }
   }
   return out
 }
 
 // Pad each occupied voice's trailing gap with rests (the tool a user runs to complete
 // a red voice). An empty measure fills voice 1.
-function fillByVoice(notes: NoteEvent[], ts: TimeSig, tuplets?: Tuplet[]): NoteEvent[] {
+function fillByVoice(notes: NoteEvent[], ts: TimeSig, tuplets: Tuplet[] | undefined, idPrefix: string): NoteEvent[] {
   const occupied = VOICES.filter(v => notes.some(n => n.voice === v))
   const targets = occupied.length ? occupied : [1 as VoiceNumber]
   const inTuplet = new Set(tuplets?.flatMap(t => t.memberIds) ?? [])
@@ -126,7 +132,7 @@ function fillByVoice(notes: NoteEvent[], ts: TimeSig, tuplets?: Tuplet[]): NoteE
       out.push(...ofVoice)
       continue
     }
-    for (const ev of fillMeasureWithRests(ofVoice, ts)) {
+    for (const ev of fillMeasureWithRests(ofVoice, ts, `${idPrefix}:v${v}`)) {
       out.push(ev.voice === v ? ev : { ...ev, voice: v })
     }
   }
@@ -191,7 +197,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           ?.measures.find(m => m.id === action.measureId)
         if (measure) {
           measure.notes.push(action.note)
-          measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
+          settleMeasure(draft, measure)
         }
         break
       }
@@ -201,7 +207,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           ?.measures.find(m => m.id === action.measureId)
         if (measure) {
           measure.notes.push(action.rest)
-          measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
+          settleMeasure(draft, measure)
         }
         break
       }
@@ -218,8 +224,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           if (newTotal <= measureCapacity(ts) + 0.001) {
             remapTupletMember(measure, rest.id, action.note.id)
             measure.notes[idx] = action.note
-            measure.notes = normalizeByVoice(measure.notes, ts, measure.tuplets)
-            pruneTuplets(measure)
+            settleMeasure(draft, measure)
           }
         }
         break
@@ -237,8 +242,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           if (newTotal <= measureCapacity(ts) + 0.001) {
             remapTupletMember(measure, old.id, action.event.id)
             measure.notes[idx] = action.event
-            measure.notes = normalizeByVoice(measure.notes, ts, measure.tuplets)
-            pruneTuplets(measure)
+            settleMeasure(draft, measure)
           }
         }
         break
@@ -250,7 +254,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         if (measure && action.events.length > 0) {
           const at = Math.max(0, Math.min(action.index, measure.notes.length))
           measure.notes.splice(at, 0, ...action.events)
-          measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
+          settleMeasure(draft, measure)
         }
         break
       }
@@ -259,8 +263,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         const measure = part?.measures.find(m => m.id === action.measureId)
         if (part && measure) {
           measure.notes = measure.notes.filter(n => n.id !== action.noteId)
-          measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
-          pruneTuplets(measure)
+          settleMeasure(draft, measure)
           // Drop ties whose endpoint was just removed (no note left to draw to).
           if (part.ties) {
             part.ties = part.ties.filter(t => t.from.note !== action.noteId && t.to.note !== action.noteId)
@@ -374,7 +377,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           const measure = draft.parts
             .find(p => p.id === edit.partId)
             ?.measures.find(m => m.id === edit.measureId)
-          if (measure) { measure.notes = edit.notes; pruneTuplets(measure); touchedParts.add(edit.partId) }
+          if (measure) { measure.notes = edit.notes; settleMeasure(draft, measure); touchedParts.add(edit.partId) }
         }
         // Drop ties whose endpoint notehead no longer exists — covers whole-note removal
         // and per-pitch deletion (a chord tone stripped while the note remains).
@@ -384,12 +387,19 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         }
         break
       }
+      case 'NORMALIZE_MEASURE': {
+        const measure = draft.parts
+          .find(p => p.id === action.partId)
+          ?.measures.find(m => m.id === action.measureId)
+        if (measure) settleMeasure(draft, measure)
+        break
+      }
       case 'FILL_MEASURE_RESTS': {
         const measure = draft.parts
           .find(p => p.id === action.partId)
           ?.measures.find(m => m.id === action.measureId)
         if (measure) {
-          measure.notes = fillByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
+          measure.notes = fillByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets, measure.id)
         }
         break
       }
@@ -400,7 +410,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         const note = measure?.notes.find(n => n.id === action.noteId)
         if (measure && note) {
           Object.assign(note, action.patch)
-          measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
+          settleMeasure(draft, measure)
         }
         break
       }
@@ -438,8 +448,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           // If all pitches removed, delete the note entirely.
           if (note.pitches.length === 0) {
             measure.notes = measure.notes.filter(n => n.id !== action.noteId)
-            measure.notes = normalizeByVoice(measure.notes, effectiveTimeSig(draft, measure), measure.tuplets)
-            pruneTuplets(measure)
+            settleMeasure(draft, measure)
           }
           // Drop ties on the removed head (whole note or just this chord tone).
           pruneUnresolvedTies(part)
@@ -467,7 +476,9 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         const parent = measure.tuplets?.find(t => orderedIds.every(id => t.memberIds.includes(id)))
         measure.tuplets ??= []
         measure.tuplets.push({
-          id: crypto.randomUUID(),
+          // Derived from the members it groups: reproducible across replays (the model reads this
+          // id back to `removeTuplet`) and unique, since one event belongs to one group per level.
+          id: `tup:${orderedIds.join(',')}`,
           played: action.played,
           inSpaceOf: action.inSpaceOf,
           memberIds: orderedIds,
@@ -486,6 +497,10 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
             .filter(t => t.id !== action.tupletId)
             .map(t => (t.parentId === action.tupletId ? { ...t, parentId: removed?.parentId } : t))
           if (measure.tuplets.length === 0) measure.tuplets = undefined
+          // Ungrouping releases these events back onto the dyadic grid, so their rests are now
+          // subject to the normal beat-revealing rules. Without this the "make a tuplet, then
+          // undo it" path left the bar's rests in whatever shape the tuplet had imposed.
+settleMeasure(draft, measure)
         }
         break
       }
@@ -516,8 +531,16 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           const U = noteBeatDuration({ duration: action.baseDuration, dots: action.baseDots })
           const ts = effectiveTimeSig(draft, measure)
           if (action.inSpaceOf * U > measureRemainingBeats(measure, ts, voice) + 0.001) break
-          const rests: Rest[] = Array.from({ length: action.played }, () => ({
-            id: crypto.randomUUID(), type: 'rest', duration: action.baseDuration, dots: action.baseDots, voice,
+          // The placed event can never exceed the whole reserved group. Check BEFORE splicing:
+          // the consume loop below bails on the same condition, but by then the placeholder rests
+          // are already in the measure, and that early `break` would strand them there as an
+          // orphan tuplet of rests nobody asked for.
+          if (W > action.played * U + 1e-6) break
+          // Derived from `action.noteId` — minted once by the command layer and carried in the
+          // action — so the reserved slots and the group get the same ids on every replay. The
+          // model reads these back as `targetRestId` to fill the remaining slots.
+          const rests: Rest[] = Array.from({ length: action.played }, (_, k) => ({
+            id: `${action.noteId}:ph${k}`, type: 'rest', duration: action.baseDuration, dots: action.baseDots, voice,
           }))
           // Translate the voice-local atIndex to a measure.notes splice index.
           let count = 0
@@ -527,7 +550,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           }
           measure.notes.splice(spliceAt, 0, ...rests)
           const ids = rests.map(r => r.id)
-          target = { id: crypto.randomUUID(), played: action.played, inSpaceOf: action.inSpaceOf, memberIds: ids, placeholderIds: [...ids] }
+          target = { id: `${action.noteId}:tup`, played: action.played, inSpaceOf: action.inSpaceOf, memberIds: ids, placeholderIds: [...ids] }
           measure.tuplets ??= []
           measure.tuplets.push(target)
           startPos = 0
@@ -550,7 +573,7 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
           consumed.push(id)
         }
         if (consumed.length === 0 || acc < W - 1e-6) break // not enough open space at this slot
-        const leftover = decomposeRests(acc - W, voice) // re-reserve the unused tail of the last slot
+        const leftover = decomposeRests(acc - W, voice, action.noteId) // re-reserve the unused tail of the last slot
 
         // Replace the first consumed slot with the placed event, insert leftover rests after it,
         // and drop the remaining consumed placeholders.
@@ -564,6 +587,9 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         target.placeholderIds = (target.placeholderIds ?? [])
           .filter(id => !consumed.includes(id))
           .concat(leftover.map(r => r.id))
+        // Leaves the tuplet's own voice untouched (normalization exempts tuplet voices), but
+        // settles the rest of the bar and drops any group this splice reduced below two members.
+        settleMeasure(draft, measure)
         break
       }
       case 'ADD_MEASURE': {

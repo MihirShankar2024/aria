@@ -10,6 +10,7 @@ import { AI_TOOLS } from '../lib/ai/tools'
 import { executeToolCall } from '../lib/ai/executor'
 import { routeModel } from '../lib/ai/router'
 import { describeActivity } from '../lib/ai/activity'
+import { restRepairActions, touchKey, type TouchKey } from '../lib/ai/restGuard'
 
 // Round-trips per prompt. Packed prompts (many edits + an analysis read) can need a lot of steps;
 // too low silently truncates the work. Batching independent edits as parallel tool calls (taught in
@@ -119,6 +120,9 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
 
     let working = score
     const stagedActions: ScoreAction[] = []
+    // Bars this batch wrote to, re-checked against the rest rules after every tool call and once
+    // more before the batch is handed to the user (see lib/ai/restGuard).
+    const touched = new Set<TouchKey>()
     let finalText = ''
     let lastStop: string | null = null
 
@@ -188,28 +192,56 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
           }
           const outcome = executeToolCall(working, block.name, block.input as Record<string, unknown>, transposedView)
           let resultForModel = outcome.result
+          let isError = outcome.isError
           if (!outcome.isError && outcome.actions.length) {
             const before = working
-            for (const a of outcome.actions) { working = scoreReducer(working, a); stagedActions.push(a) }
-            stagedThisIter = true
-            // A part-creating call (addPart/addPianoPart) mints its ids inside the reducer, so the
-            // model can't learn them from the command result — and the snapshot is never re-sent.
-            // Echo the new staff + its bar ids so the model can write into it in the SAME prompt
-            // instead of stalling ("the sax part has no ids yet, re-prompt me").
-            const newParts = describeNewParts(before, working, transposedView)
-            if (newParts) resultForModel = { ...(outcome.result as object), newParts }
-            // Echo the touched bar's resulting content so the model SEES its own edit. The score
-            // snapshot is sent only once (first user message); without this, a multi-turn edit sees
-            // only terse {ok, placedId} results and re-places into bars it already filled (notes get
-            // cloned, the second pass overflows into fresh measures). Note ids in the echo also let
-            // later turns anchor markings/articulations/ties without re-reading.
-            const inp = block.input as { partId?: string; measureId?: string }
-            if (inp.partId && inp.measureId) {
-              const measure = projectMeasureById(working, inp.partId, inp.measureId, transposedView)
-              if (measure) resultForModel = { ...(resultForModel as object), measure }
+            for (const a of outcome.actions) working = scoreReducer(working, a)
+
+            // The command layer validates against its own view and answers { ok:true, placedId },
+            // but several reducer cases re-check and bail (capacity on REPLACE_REST/REPLACE_EVENT,
+            // every guard in CREATE_TUPLET/PLACE_TUPLET_NOTE). That divergence used to be invisible:
+            // the model was told its edit landed, then anchored later calls to a placedId that never
+            // existed — which is how a revert-and-retry turns into confusion. Immer returns the SAME
+            // reference when a recipe changed nothing, so an unchanged score means every action was
+            // dropped. Report that instead of staging a lie.
+            if (working === before) {
+              isError = true
+              resultForModel = {
+                ok: false,
+                reason: 'no_effect',
+                detail: 'The score is unchanged — the edit was rejected (capacity, or an invalid target/tuplet), or it already matched. Re-read the bar with getMeasures before trying something different; do NOT repeat this call.',
+              }
+            } else {
+              stagedActions.push(...outcome.actions)
+              stagedThisIter = true
+              const t = block.input as { partId?: string; measureId?: string }
+              if (t.partId && t.measureId) touched.add(touchKey(t.partId, t.measureId))
+              // Repair NOW, not just at the end: the echo below shows the model this bar's contents,
+              // and it must see the canonical form it will actually get, or it reasons about — and
+              // builds on top of — a bar that is about to change under it.
+              for (const repair of restRepairActions(working, touched)) {
+                working = scoreReducer(working, repair)
+                stagedActions.push(repair)
+              }
+
+              // A part-creating call (addPart/addPianoPart) mints its ids inside the reducer, so the
+              // model can't learn them from the command result — and the snapshot is never re-sent.
+              // Echo the new staff + its bar ids so the model can write into it in the SAME prompt
+              // instead of stalling ("the sax part has no ids yet, re-prompt me").
+              const newParts = describeNewParts(before, working, transposedView)
+              if (newParts) resultForModel = { ...(outcome.result as object), newParts }
+              // Echo the touched bar's resulting content so the model SEES its own edit. The score
+              // snapshot is sent only once (first user message); without this, a multi-turn edit sees
+              // only terse {ok, placedId} results and re-places into bars it already filled (notes get
+              // cloned, the second pass overflows into fresh measures). Note ids in the echo also let
+              // later turns anchor markings/articulations/ties without re-reading.
+              if (t.partId && t.measureId) {
+                const measure = projectMeasureById(working, t.partId, t.measureId, transposedView)
+                if (measure) resultForModel = { ...(resultForModel as object), measure }
+              }
             }
           }
-          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(resultForModel), is_error: outcome.isError })
+          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(resultForModel), is_error: isError })
         }
 
         // Stream progress into the turn as the model works: a fresh snapshot of the edits so far
@@ -230,6 +262,17 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
           continue
         }
         break
+      }
+
+      // Final invariant sweep before the batch becomes approvable. The per-call repair above already
+      // catches the common case, but this is the one that has to hold: whatever sequence of edits,
+      // reverts and retries the model made — including a bar left non-canonical by an interaction
+      // between two calls, or by some future action type that forgets to settle — the batch the user
+      // approves cannot violate the rest rules. The catch block repeats it, because an abort mid-hop
+      // throws past this point and still offers its partial work for approval.
+      for (const repair of restRepairActions(working, touched)) {
+        working = scoreReducer(working, repair)
+        stagedActions.push(repair)
       }
 
       // Cancelling a parked question (or between hops) breaks the loop without an abort, so this path
@@ -253,6 +296,12 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
       // Stop aborts the in-flight request, which surfaces here as an AbortError. That's a user action,
       // not a failure: keep the edits already staged so they can still be approved, and show no error.
       if (cancelledRef.current) {
+        // Same invariant sweep as the success path — a batch cut short by Stop is still approvable,
+        // so it still has to be legal.
+        for (const repair of restRepairActions(working, touched)) {
+          working = scoreReducer(working, repair)
+          stagedActions.push(repair)
+        }
         const stagedEdit = stagedActions.length ? { actions: stagedActions } : undefined
         patchTurn(asstId, {
           status: 'done',

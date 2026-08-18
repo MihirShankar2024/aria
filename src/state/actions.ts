@@ -17,6 +17,11 @@ export type ScoreAction =
   // (absolute; replaces). dy = vertical drag delta (accumulates). Keyed by articulation type.
   | { type: 'UPDATE_ARTICULATION_OFFSET'; partId: string; measureId: string; noteId: string; artType: ArticulationType; dx: number; dy: number }
   | { type: 'FILL_MEASURE_RESTS'; partId: string; measureId: string }
+  // Re-settle a measure's structural invariants (dissolve dead tuplets, canonicalize rest
+  // grouping) without changing its content. Duration-invariant and idempotent. Appended to the
+  // AI's staged batch for any bar the batch left non-canonical, so an edit/revert/retry sequence
+  // can't hand the user a batch that violates the rest rules on approval.
+  | { type: 'NORMALIZE_MEASURE'; partId: string; measureId: string }
   | { type: 'APPLY_MEASURE_NOTES'; edits: { partId: string; measureId: string; notes: NoteEvent[] }[]; removedIds?: string[] }
   | { type: 'UPDATE_NOTE'; partId: string; measureId: string; noteId: string; patch: Partial<Note> }
   | { type: 'ADD_MEASURE'; partId: string; seed: string }

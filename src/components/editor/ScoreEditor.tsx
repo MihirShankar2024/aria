@@ -3,7 +3,8 @@ import { Minus, Plus } from 'lucide-react'
 import { useScore } from '../../hooks/useScore'
 import { usePlayback } from '../../hooks/usePlayback'
 import { useScrollSync } from '../../hooks/useScrollSync'
-import { usePlaybackScroll, scrollToStartIfNeeded } from '../../hooks/usePlaybackScroll'
+import { usePlaybackScroll } from '../../hooks/usePlaybackScroll'
+import { hasSoundingContent } from '../../lib/playback/schedule'
 import { StaffCanvas } from './StaffCanvas'
 import { GrandStaffCanvas } from './GrandStaffCanvas'
 import { DurationToolbar } from './DurationToolbar'
@@ -19,11 +20,11 @@ import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
 import { PlaybackBar } from '../playback/PlaybackBar'
 import { PlaybackComet } from '../playback/PlaybackComet'
-import { computeSystemStaveWidths } from '../../lib/vexflow/renderer'
+import { buildSystemLayout, type StaffSpec } from '../../lib/vexflow/renderer'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
-import { transposeChromatic, diatonicStep } from '../../lib/transposition/transpose'
+import { transposeChromatic, diatonicStep, transposeKeySigForDisplay, transposeMeasuresForDisplay } from '../../lib/transposition/transpose'
 import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, type SelectionDrag } from './noteSelection'
 import { setClipboard } from './clipboard'
 import type { PendingRest } from './useDeleteTrail'
@@ -97,7 +98,13 @@ export function ScoreEditor() {
   // Latest keyboard cursor reported by a single-staff canvas, so the AI can resolve "here". Ref to
   // avoid re-rendering on cursor moves.
   const aiCursorRef = useRef<{ partId: string; measureNumber: number; eventId?: string } | null>(null)
-  const { status, play, pause, reset } = usePlayback()
+  // The seek domain is derived by usePlaybackScroll (it owns the timeline), which is set up further
+  // down — so the transport reaches it through this stable indirection.
+  const getHomeSecRef = useRef<() => number>(() => 0)
+  const getHomeSec = useCallback(() => getHomeSecRef.current(), [])
+  const {
+    status, cursorVersion, play, pause, seek, reset, getPositionSec, beginScrub, scrubTo, endScrub,
+  } = usePlayback({ getHomeSec })
 
   const [selectedDuration, setSelectedDuration] = useState<Duration>('quarter')
   const [isDotted, setIsDotted] = useState(false)
@@ -191,8 +198,63 @@ export function ScoreEditor() {
   // Which version the transport plays while a review is pending (ReviewBar toggle).
   const [reviewPlaybackTarget, setReviewPlaybackTarget] = useState<'original' | 'ai'>('ai')
   const playbackScore = reviewActive && reviewPlaybackTarget === 'ai' ? previewScore : score
-  const { reportLayout, getPlaybackVisual } = usePlaybackScroll({ scrollSync, score: playbackScore, status })
+  // Selection carries composite per-notehead keys; playback and the seek domain work in event ids,
+  // so collapse them once here (a partial chord selection scopes to the whole event).
+  const selectedEventIds = useMemo(
+    () => (selectedNoteIds.size > 0 ? new Set([...selectedNoteIds].map(k => parseSelKey(k).id)) : undefined),
+    [selectedNoteIds],
+  )
+  // One system-wide layout for the whole score: a shared stave width AND a shared note-start per
+  // measure index, so barlines and noteheads both align vertically across every staff (standard
+  // system engraving). During review, live and preview parts are laid out together so a track's
+  // original and clone stay measure-for-measure comparable.
+  //
+  // The specs must describe what is actually DRAWN, which means display space: `StaffCanvas`
+  // renders `transposeKeySigForDisplay(keySig, instrument)`, so a Bb trumpet in a sharp key draws a
+  // wider signature than a concert-pitch flute. The measured note-start offset is only right if this
+  // pass sees the same signature — hence `transposedView` in the deps, and each part taking its OWN
+  // source score's globals rather than a single conflated one.
+  const systemLayout = useMemo(() => {
+    const specsFor = (src: Score): StaffSpec[] =>
+      groupParts(src.parts).flatMap((group): StaffSpec[] =>
+        group.type === 'grand'
+          // Piano is never transposed, and its two staves are notationally linked: both take the
+          // treble's signatures.
+          ? [
+              { measures: group.treble.measures, keySig: src.globalKeySig, timeSig: src.globalTimeSig, clef: 'treble', isGrand: true },
+              { measures: group.bass.measures, keySig: src.globalKeySig, timeSig: src.globalTimeSig, clef: 'bass', isGrand: true },
+            ]
+          : [{
+              measures: transposedView
+                ? transposeMeasuresForDisplay(group.part.measures, group.part.instrument)
+                : group.part.measures,
+              keySig: transposedView
+                ? transposeKeySigForDisplay(src.globalKeySig, group.part.instrument)
+                : src.globalKeySig,
+              timeSig: src.globalTimeSig,
+              clef: group.part.clef ?? 'treble',
+              isGrand: false,
+            }],
+      )
+    return buildSystemLayout(
+      previewScore ? [...specsFor(score), ...specsFor(previewScore)] : specsFor(score),
+    )
+  }, [score, previewScore, transposedView])
+
+  const {
+    getPlaybackVisual, timeAtContentX, revealCursor, getHomeSec: getHomeSecImpl, getDomainEndSec,
+  } = usePlaybackScroll({ scrollSync, score: playbackScore, system: systemLayout, status, getPositionSec, selectedEventIds })
+  useEffect(() => { getHomeSecRef.current = getHomeSecImpl }, [getHomeSecImpl])
   const mainRef = useRef<HTMLElement>(null)
+
+  // The cursor must stay inside the seek domain: editing the score or changing the selection can
+  // move (or shrink) it out from under a parked cursor.
+  useEffect(() => {
+    if (status === 'playing') return
+    const pos = getPositionSec()
+    const home = getHomeSecImpl()
+    if (pos < home || pos > getDomainEndSec()) seek(home)
+  }, [playbackScore, selectedEventIds, status, getPositionSec, getHomeSecImpl, getDomainEndSec, seek])
 
   // Entering/leaving review: reset the transport (a paused playhead would RESUME the previously
   // built schedule — possibly the other version), default to auditioning the AI version, and clear
@@ -206,15 +268,29 @@ export function ScoreEditor() {
   const volumesRef = useRef(volumes)
   volumesRef.current = volumes
 
-  const handlePlay = useCallback((sc: typeof score, selectedNoteIds?: Set<string>) => {
-    if (status === 'stopped') scrollToStartIfNeeded(scrollSync)
-    // Selection carries composite per-notehead keys; playback filters by event id, so
-    // collapse to the set of selected event ids (partial chords play as the whole event).
-    const eventIds = selectedNoteIds && selectedNoteIds.size > 0
-      ? new Set([...selectedNoteIds].map(k => parseSelKey(k).id))
-      : selectedNoteIds
-    play(sc, eventIds, volumesRef.current)
-  }, [status, play, scrollSync])
+  const handlePlay = useCallback((sc: typeof score) => {
+    // Keep the cursor in view when starting from a spot the user has since scrolled away from.
+    revealCursor(getPositionSec())
+    play(sc, selectedEventIds, volumesRef.current)
+  }, [play, selectedEventIds, revealCursor, getPositionSec])
+
+  // Committing a comet click/drag: land the cursor and keep it on screen.
+  const handleScrubEnd = useCallback((sec: number) => {
+    endScrub(sec)
+    revealCursor(sec)
+  }, [endScrub, revealCursor])
+
+  const handleReset = useCallback(() => {
+    reset()
+    revealCursor(getHomeSecImpl())
+  }, [reset, revealCursor, getHomeSecImpl])
+
+  // Cursor position isn't React state (it moves every frame), so re-read it on each discrete jump.
+  const atStart = useMemo(
+    () => getPositionSec() <= getHomeSecImpl() + 1e-6,
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- cursorVersion is the change signal
+    [cursorVersion, selectedEventIds, playbackScore, status, getPositionSec, getHomeSecImpl],
+  )
 
   // Accidentals are note-only — choosing one means the user intends a note, so drop
   // out of rest mode. (Dots stay valid for rests, so they don't toggle rest off.)
@@ -275,7 +351,7 @@ export function ScoreEditor() {
       const measure = mIdx >= 0 ? part!.measures[mIdx] : undefined
       if (!part || !measure) continue
       const remove = new Set(restIds)
-      const notes = normalizeMeasureRests(measure.notes.filter(n => !remove.has(n.id)), effectiveTimeSigAt(part.measures, mIdx, sc.globalTimeSig))
+      const notes = normalizeMeasureRests(measure.notes.filter(n => !remove.has(n.id)), effectiveTimeSigAt(part.measures, mIdx, sc.globalTimeSig), measure.id)
       edits.push({ partId, measureId, notes })
     }
     setPendingRests(null)
@@ -362,7 +438,7 @@ export function ScoreEditor() {
             for (let mIdx = 0; mIdx < part.measures.length; mIdx++) {
               const measure = part.measures[mIdx]
               if (!measure.notes.some(n => byEvent.has(n.id))) continue
-              const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, scoreRef.current.globalTimeSig))
+              const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, scoreRef.current.globalTimeSig), measure.id)
               edits.push({ partId: part.id, measureId: measure.id, notes })
             }
           }
@@ -481,7 +557,7 @@ export function ScoreEditor() {
                 if (!measure.notes.some(n => byEvent.has(n.id))) continue
                 // Remove selected noteheads (emptied chords drop out), then shift the rest
                 // left (no in-place rests), like collapsePending.
-                const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, sc.globalTimeSig))
+                const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, sc.globalTimeSig), measure.id)
                 edits.push({ partId: part.id, measureId: measure.id, notes })
               }
             }
@@ -615,7 +691,7 @@ export function ScoreEditor() {
         const measure = part.measures[mIdx]
         if (!measure.notes.some(n => byEvent.has(n.id))) continue
         // Remove selected noteheads (emptied chords drop out) and shift the rest left.
-        const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, score.globalTimeSig))
+        const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, score.globalTimeSig), measure.id)
         edits.push({ partId: part.id, measureId: measure.id, notes })
       }
     }
@@ -702,18 +778,6 @@ export function ScoreEditor() {
     return { parts, tones }
   }, [reviewPlan, score.parts])
 
-  // One shared stave-width per measure index across all parts, so barlines align vertically
-  // across every staff (standard system engraving). During review, live and preview parts are
-  // sized together so a track's original and clone stay measure-for-measure comparable.
-  const systemStaveWidths = useMemo(
-    () => computeSystemStaveWidths(
-      previewScore ? [...score.parts, ...previewScore.parts] : score.parts,
-      displayScore.globalTimeSig,
-      displayScore.globalKeySig,
-    ),
-    [score.parts, previewScore, displayScore.globalTimeSig, displayScore.globalKeySig],
-  )
-
   const commonCanvasProps = {
     dispatch,
     previewIds,
@@ -762,7 +826,7 @@ export function ScoreEditor() {
     // when nothing is staged (displayScore === score).
     initialTempo: displayScore.tempo,
     tempoChanges: displayScore.tempoChanges,
-    forcedStaveWidths: systemStaveWidths.length ? systemStaveWidths : undefined,
+    systemLayout: systemLayout.measureCount ? systemLayout : undefined,
     scrollSync,
     pendingRestIds: pendingRestIdSet,
     onNotePlaced: handleNotePlaced,
@@ -903,7 +967,8 @@ export function ScoreEditor() {
           })}
         />
 
-        <main ref={mainRef} className="flex-1 px-6 pt-3 pb-8 space-y-3 overflow-y-auto">
+        {/* Review opens the gaps between tracks so the comet's lane clears the diff bubbles. */}
+        <main ref={mainRef} className={`flex-1 px-6 pt-3 pb-8 overflow-y-auto ${reviewPlan ? 'space-y-6' : 'space-y-3'}`}>
           {(() => {
             // Renders one track group (header + staff). During review, `source` picks which
             // score's sigs/tempo the staff draws (live for originals, preview for clones and
@@ -916,11 +981,10 @@ export function ScoreEditor() {
                 cardClassName?: string
                 badge?: TrackBadge
                 previewIds: Set<string>
-                reportsLayout?: boolean
-                wrapperClassName?: string
+                /** Diff clones mirror the layout: their label sits under the staff, not above it. */
+                headerBelow?: boolean
               },
             ) => {
-              const playbackLayoutProps = opts.reportsLayout ? { onPlaybackLayoutChange: reportLayout } : {}
               const canvasOverrides = {
                 previewIds: opts.previewIds,
                 cardClassName: opts.cardClassName,
@@ -929,17 +993,24 @@ export function ScoreEditor() {
               }
               const headerProps = {
                 badge: opts.badge,
+                below: opts.headerBelow,
                 canRemove: !reviewActive && groups.length > 1,
                 onAddMeasures: reviewActive ? undefined : () => setAddMeasuresOpen(true),
               }
               if (group.type === 'grand') {
+                const header = (
+                  <TrackHeader
+                    name="Piano"
+                    {...headerProps}
+                    onRemove={() => setRemoveTarget({ partId: group.treble.id, name: 'Piano' })}
+                  />
+                )
                 return (
-                  <div key={group.treble.id + (opts.keySuffix ?? '')} className={opts.wrapperClassName}>
-                    <TrackHeader
-                      name="Piano"
-                      {...headerProps}
-                      onRemove={() => setRemoveTarget({ partId: group.treble.id, name: 'Piano' })}
-                    />
+                  <div
+                    key={group.treble.id + (opts.keySuffix ?? '')}
+                    data-diff-block={opts.headerBelow ? '' : undefined}
+                  >
+                    {!opts.headerBelow && header}
                     <GrandStaffCanvas
                       treblePart={group.treble}
                       bassPart={group.bass}
@@ -947,21 +1018,27 @@ export function ScoreEditor() {
                       bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
                       timeSig={opts.source.globalTimeSig}
                       keySig={opts.source.globalKeySig}
-                      {...playbackLayoutProps}
                       {...commonCanvasProps}
                       {...canvasOverrides}
                     />
+                    {opts.headerBelow && header}
                   </div>
                 )
               }
               const { part } = group
+              const header = (
+                <TrackHeader
+                  name={part.name}
+                  {...headerProps}
+                  onRemove={() => setRemoveTarget({ partId: part.id, name: part.name })}
+                />
+              )
               return (
-                <div key={part.id + (opts.keySuffix ?? '')} className={opts.wrapperClassName}>
-                  <TrackHeader
-                    name={part.name}
-                    {...headerProps}
-                    onRemove={() => setRemoveTarget({ partId: part.id, name: part.name })}
-                  />
+                <div
+                  key={part.id + (opts.keySuffix ?? '')}
+                  data-diff-block={opts.headerBelow ? '' : undefined}
+                >
+                  {!opts.headerBelow && header}
                   <StaffCanvas
                     partId={part.id}
                     instrument={part.instrument}
@@ -971,53 +1048,54 @@ export function ScoreEditor() {
                     clef={part.clef}
                     ties={part.ties ?? EMPTY_TIES}
                     annotations={part.annotations ?? EMPTY_ANNOTATIONS}
-                    {...playbackLayoutProps}
                     {...commonCanvasProps}
                     {...canvasOverrides}
                     onCursorChange={(c) => { aiCursorRef.current = c }}
                   />
+                  {opts.headerBelow && header}
                 </div>
               )
             }
 
             if (!reviewPlan) {
-              return groups.map((group, i) =>
-                renderGroup(group, { source: score, previewIds, reportsLayout: i === 0 }))
+              return groups.map(group => renderGroup(group, { source: score, previewIds }))
             }
 
-            const goldWrapper = 'rounded-xl bg-amber-400/10 ring-1 ring-amber-400/40 p-1.5'
-            const redWrapper = 'rounded-xl bg-red-400/10 ring-1 ring-red-500/40 p-1.5'
-            return reviewPlan.map((entry, i) => {
+            // Diff clones are ordinary staff cards, tinted — no extra wrapper, so they line up
+            // with every other track.
+            const goldCard = 'bg-amber-50 ring-1 ring-amber-400/50'
+            const redCard = 'bg-red-50 ring-1 ring-red-500/40'
+            return reviewPlan.map(entry => {
               switch (entry.kind) {
                 case 'unchanged':
-                  return renderGroup(entry.group, { source: score, previewIds: EMPTY_PREVIEW_IDS, reportsLayout: i === 0 })
+                  return renderGroup(entry.group, { source: score, previewIds: EMPTY_PREVIEW_IDS })
                 case 'modified': {
                   const key = entry.original.type === 'grand' ? entry.original.treble.id : entry.original.part.id
                   return (
-                    <div key={`${key}::pair`} className="rounded-xl ring-1 ring-violet-400/25 p-1.5 space-y-2">
+                    <div key={`${key}::pair`} className="rounded-xl ring-1 ring-violet-400/25 p-1.5 space-y-8">
                       {renderGroup(entry.original, {
-                        source: score, previewIds: EMPTY_PREVIEW_IDS, reportsLayout: i === 0,
+                        source: score, previewIds: EMPTY_PREVIEW_IDS,
                         badge: { text: 'Original', tone: 'neutral' },
                       })}
                       {renderGroup(entry.clone, {
-                        source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: 'bg-amber-50',
+                        source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: goldCard,
                         badge: { text: 'AI version — replace', tone: 'gold' },
-                        wrapperClassName: goldWrapper,
+                        headerBelow: true,
                       })}
                     </div>
                   )
                 }
                 case 'added':
                   return renderGroup(entry.group, {
-                    source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: 'bg-amber-50',
+                    source: previewScore!, keySuffix: '::ai', previewIds, cardClassName: goldCard,
                     badge: { text: 'AI version — add', tone: 'gold' },
-                    wrapperClassName: goldWrapper, reportsLayout: i === 0,
+                    headerBelow: true,
                   })
                 case 'removed':
                   return renderGroup(entry.group, {
-                    source: score, previewIds: EMPTY_PREVIEW_IDS, cardClassName: 'bg-red-50',
+                    source: score, previewIds: EMPTY_PREVIEW_IDS, cardClassName: redCard,
                     badge: { text: 'AI change — delete', tone: 'red' },
-                    wrapperClassName: redWrapper, reportsLayout: i === 0,
+                    headerBelow: true,
                   })
               }
             })
@@ -1025,12 +1103,19 @@ export function ScoreEditor() {
         </main>
       </div>
 
-      <PlaybackComet
-        status={status}
-        getPlaybackVisual={getPlaybackVisual}
-        scrollSync={scrollSync}
-        mainRef={mainRef}
-      />
+      {/* The cursor exists as soon as there is anything to play — parked on the first note. */}
+      {hasSoundingContent(playbackScore) && (
+        <PlaybackComet
+          status={status}
+          getPlaybackVisual={getPlaybackVisual}
+          scrollSync={scrollSync}
+          mainRef={mainRef}
+          timeAtContentX={timeAtContentX}
+          onScrubStart={beginScrub}
+          onScrubMove={scrubTo}
+          onScrubEnd={handleScrubEnd}
+        />
+      )}
 
       {/* Playback bar + add instrument, grouped to fit within the left column width */}
       <footer className="sticky bottom-0 px-6 py-4 border-t border-white/10 bg-black/30 backdrop-blur-sm">
@@ -1039,9 +1124,9 @@ export function ScoreEditor() {
             score={playbackScore}
             status={status}
             onPlay={handlePlay}
-            onStop={pause}
-            onReset={() => { reset(); scrollSync.scrollAllTo(0, true) }}
-            selectedNoteIds={selectedNoteIds.size > 0 ? selectedNoteIds : undefined}
+            onPause={pause}
+            onReset={handleReset}
+            atStart={atStart}
           />
           <AddInstrumentButton dispatch={dispatch} />
         </div>
@@ -1079,6 +1164,7 @@ function TrackHeader({
   onRemove,
   onAddMeasures,
   badge,
+  below = false,
 }: {
   name: string
   canRemove: boolean
@@ -1087,9 +1173,11 @@ function TrackHeader({
   onAddMeasures?: () => void
   /** Review-state pill ("Original" / "Will be added if approved" / …). */
   badge?: TrackBadge
+  /** Rendered under its staff instead of above it (AI diff clones). */
+  below?: boolean
 }) {
   return (
-    <div className="flex items-center gap-2 mb-2 group">
+    <div className={`flex items-center gap-2 group ${below ? 'mt-2' : 'mb-2'}`}>
       <p className="text-[11px] text-white/35 font-medium tracking-widest uppercase">{name}</p>
       {badge && (
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${BADGE_TONES[badge.tone]}`}>

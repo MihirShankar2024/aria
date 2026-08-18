@@ -1,11 +1,13 @@
-import type { Score, NoteEvent, Tuplet } from '../../types/score'
-import type { MeasureGeometry, NoteGeometry } from '../vexflow/renderer'
-import { effectiveTimeSigAt, eventBeats, measureCapacity } from '../beats'
+import type { Score } from '../../types/score'
+import type { SystemLayout } from '../vexflow/renderer'
+import { effectiveTimeSigAt, measureCapacity } from '../beats'
+import { toFloat } from '../rational'
 
-export interface PlaybackLayout {
-  measures: MeasureGeometry[]
-  notes: NoteGeometry[]
-}
+/**
+ * The constant gap VexFlow inserts between a stave's note-start and tick-context x = 0
+ * (`Metrics.get('Stave.padding')`). It is global, so it applies identically to every staff.
+ */
+const STAVE_NOTE_PADDING = 12
 
 export interface PlaybackTimelinePoint {
   time: number
@@ -19,12 +21,6 @@ function getEffectiveTempo(score: Score, measureNumber: number): number {
     else break
   }
   return tempo
-}
-
-// Sounded seconds for an event, including any tuplet scaling (tuplet members sound shorter
-// than their written value, so the timeline must use the scaled beat count).
-function eventDurationSeconds(event: NoteEvent, tempo: number, tuplets?: Tuplet[]): number {
-  return eventBeats(event, tuplets) * (60 / tempo)
 }
 
 /** Map transport time (seconds) to a horizontal scroll x using the last event at/before t. */
@@ -58,53 +54,91 @@ export function xAtTimeSmooth(points: PlaybackTimelinePoint[], t: number): numbe
 }
 
 /**
- * Build a time → x timeline from the first part's rhythm and rendered note positions.
- * Measure widths are system-aligned, so any staff's geometry works.
+ * Inverse of `xAtTimeSmooth`: map an engraved x back to transport time, interpolating between the
+ * surrounding onsets. Points are monotonic non-decreasing in both axes (they follow engraved order),
+ * so a forward scan mirrors the time→x walk exactly. Out-of-range x clamps to the first/last onset,
+ * which is what a scrub past either end of the music should do.
  */
-export function buildPlaybackTimeline(score: Score, layout: PlaybackLayout): PlaybackTimelinePoint[] {
-  const part = score.parts[0]
-  if (!part) return []
+export function timeAtX(points: PlaybackTimelinePoint[], x: number): number {
+  if (points.length === 0) return 0
+  if (x <= points[0].x) return points[0].time
+  for (let i = 1; i < points.length; i++) {
+    if (points[i].x >= x) {
+      const a = points[i - 1]
+      const b = points[i]
+      const span = b.x - a.x
+      // Coincident x (several onsets engraved at the same place — empty-measure fallbacks all sit
+      // on `noteStartX`) collapses to the earliest of them, matching the `x <= points[0].x` clamp.
+      return span > 0 ? a.time + (b.time - a.time) * ((x - a.x) / span) : a.time
+    }
+  }
+  return points[points.length - 1].time
+}
 
-  const noteById = new Map(layout.notes.map(n => [n.id, n]))
-  const measureCount = Math.max(...score.parts.map(p => p.measures.length))
-  // No seed point at x=0: the first onset is already at time 0, and a seed there would park the
-  // cursor at the card's left edge (left of the clef) for the opening frame, then snap it forward
-  // to the first notehead. The first real point IS the start.
+/** Nearest onset time to `t`. The single snap primitive behind drag- and click-to-seek. */
+export function snapToOnset(points: PlaybackTimelinePoint[], t: number): number {
+  if (points.length === 0) return 0
+  let best = points[0].time
+  let bestDist = Math.abs(t - best)
+  for (const p of points) {
+    const d = Math.abs(t - p.time)
+    // Strict `<` keeps the earliest of equally-distant onsets, so a snap is deterministic.
+    if (d < bestDist) { best = p.time; bestDist = d }
+    // Points are sorted by time: once we start moving away, no later point can be closer.
+    else if (p.time > t) break
+  }
+  return best
+}
+
+/**
+ * Build a transport-time → engraved-x timeline directly from the system's shared column table.
+ *
+ * The column table IS a time→x map: every column is an exact onset with an x that every staff
+ * agrees on. So the timeline covers EVERY part's and voice's onsets, which is what
+ * `usePlaybackScroll` has always wanted — it takes onsets from the sounding schedule (all parts,
+ * both voices) and x from here.
+ *
+ * This replaces two hacks that only worked because nothing better was available: reading rhythm
+ * from `score.parts[0]` alone, and picking a single "primary voice" per measure to keep the points
+ * monotonic. Columns are already a merged, monotonic time axis, so neither is needed.
+ *
+ * Bar durations come from the column table's own capacity, not from a re-walk of part 0's meter, so
+ * a bar can never be timed against one meter while being engraved against another.
+ *
+ * Absolute x needs no rendered geometry at all. VexFlow places a note at
+ * `tickContext.getX() + stave.getNoteStartX() + Stave.padding`, and both the measure's x and its
+ * note-start are system-wide, so the column's dx pins it exactly.
+ */
+export function buildPlaybackTimeline(score: Score, sys: SystemLayout): PlaybackTimelinePoint[] {
+  const measures = score.parts[0]?.measures ?? []
   const points: PlaybackTimelinePoint[] = []
   let absTime = 0
 
-  for (let mIdx = 0; mIdx < measureCount; mIdx++) {
-    const timeSig = effectiveTimeSigAt(score.parts[0]?.measures ?? [], mIdx, score.globalTimeSig)
-    const measure = part.measures[mIdx]
-    const measureNum = measure?.number ?? (mIdx + 1)
-    const tempo = getEffectiveTempo(score, measureNum)
-    const measureGeom = layout.measures[mIdx]
-    // For a measure with nothing engraved, sit where a note would be (past the clef/key/time sig)
-    // rather than on the barline, so entering an empty bar doesn't lurch the cursor backwards.
-    const fallbackX = measureGeom?.noteStartX ?? measureGeom?.x ?? 0
+  for (let mIdx = 0; mIdx < sys.measureCount; mIdx++) {
+    const tempo = getEffectiveTempo(score, measures[mIdx]?.number ?? mIdx + 1)
+    const secPerBeat = 60 / tempo
+    // Absolute x of this measure's note-start. `Stave.padding` is the constant VexFlow inserts
+    // between the note-start and tick-context zero (node_modules/vexflow .../note.js).
+    const noteStartX = sys.measureX[mIdx] + sys.noteStartOffsets[mIdx]
+    const table = sys.columns[mIdx]
 
-    // Quarter-note beats per bar (NOT timeSig.beats — that's the numerator, eighths in 6/8).
-    const measureDuration = measureCapacity(timeSig) * (60 / tempo)
-    const measureStart = absTime
-    if (measure && measure.notes.length > 0) {
-      // The playhead is a single cursor, but voices are independent timelines that each
-      // restart at the barline (mirroring the audio scheduler). Walking measure.notes
-      // linearly would sum BOTH voices and over-advance — fatal for true polyrhythms.
-      // Track one voice's onsets (voices stack vertically at the same x, so one suffices)
-      // from measureStart, keeping the time→x points monotonic for xAtTime.
-      const primaryVoice = ([1, 2] as const).find(v => measure.notes.some(n => n.voice === v)) ?? 1
-      let voiceTime = measureStart
-      for (const event of measure.notes) {
-        if (event.voice !== primaryVoice) continue
-        const geom = noteById.get(event.id)
-        points.push({ time: voiceTime, x: geom?.cx ?? fallbackX })
-        voiceTime += eventDurationSeconds(event, tempo, measure.tuplets)
-      }
+    if (!table || table.columns.length === 0) {
+      // Nothing engraved here: sit where a note would be (past the clef/key/time sig) rather than
+      // on the barline, so entering an empty bar doesn't lurch the cursor backwards.
+      points.push({ time: absTime, x: noteStartX })
     } else {
-      points.push({ time: measureStart, x: fallbackX })
+      for (const col of table.columns) {
+        // Anchor on the notehead's left edge — its attack point, and the line a stem is drawn on —
+        // so the playhead rides the stem instead of bisecting the head.
+        points.push({ time: absTime + toFloat(col.onset) * secPerBeat, x: noteStartX + STAVE_NOTE_PADDING + col.dx })
+      }
     }
-    // Always snap to the barline so parts/voices stay aligned regardless of fill.
-    absTime = measureStart + measureDuration
+    // Always snap to the barline so parts and voices stay aligned regardless of fill. Capacity is
+    // in quarter-note beats (NOT timeSig.beats, which is the numerator — eighths in 6/8).
+    const capacity = table && table.capacity.num > 0
+      ? toFloat(table.capacity)
+      : measureCapacity(effectiveTimeSigAt(measures, mIdx, score.globalTimeSig))
+    absTime += capacity * secPerBeat
   }
 
   return points

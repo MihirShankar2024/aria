@@ -4,6 +4,7 @@ import {
   type GrandStaffLayout,
   type NoteGeometry,
   type TieGeometry,
+  type SystemLayout,
   GRAND_TREBLE_Y,
   GRAND_BASS_Y,
   GRAND_STAFF_HEIGHT,
@@ -15,7 +16,6 @@ import { getClipboard, cloneWithFreshIds } from './clipboard'
 import { buildTie } from '../../lib/ties'
 import { InsertStaff } from './InsertStaff'
 import type { ScrollSync } from '../../hooks/useScrollSync'
-import type { PlaybackLayout } from '../../hooks/usePlaybackScroll'
 import { slurHandlePoints, slurArcPath, hitSlurHandle, slurEditPatch, SLUR_HANDLE_R, type SlurEdit } from './slurEditing'
 import { hitGlyphHandle, GLYPH_HANDLE_R, type GlyphEdit } from './accidentalEditing'
 import { useDeleteTrail, TRAIL_MS, type PendingRest } from './useDeleteTrail'
@@ -136,7 +136,7 @@ interface GrandStaffCanvasProps {
   advanceOnPlace?: boolean
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
-  forcedStaveWidths?: number[]
+  systemLayout?: SystemLayout
   scrollSync?: ScrollSync
   pendingRestIds?: Set<string>
   isSelectMode?: boolean
@@ -156,7 +156,6 @@ interface GrandStaffCanvasProps {
   onInsertComplete?: () => void
   onPlaceFailed?: () => void
   onRestsCommitted?: (pending: PendingRest[]) => void
-  onPlaybackLayoutChange?: (layout: PlaybackLayout) => void
 }
 
 export function GrandStaffCanvas({
@@ -191,7 +190,7 @@ export function GrandStaffCanvas({
   advanceOnPlace = false,
   initialTempo,
   tempoChanges = [],
-  forcedStaveWidths,
+  systemLayout,
   scrollSync,
   pendingRestIds,
   isSelectMode = false,
@@ -209,7 +208,6 @@ export function GrandStaffCanvas({
   onFillComplete,
   onInsertComplete,
   onPlaceFailed,
-  onPlaybackLayoutChange,
 }: GrandStaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -292,22 +290,14 @@ export function GrandStaffCanvas({
         bassTies: bassPart.ties ?? [],
         initialTempo,
         tempoChanges,
-        forcedStaveWidths,
+        systemLayout,
         previewIds,
       })
       setLayout(result)
     } catch (err) {
       console.error('Grand staff render failed', err)
     }
-  }, [treblePart, bassPart, timeSig, keySig, initialTempo, tempoChanges, forcedStaveWidths, previewIds])
-
-  useEffect(() => {
-    if (!layout || !onPlaybackLayoutChange) return
-    onPlaybackLayoutChange({
-      measures: layout.measures,
-      notes: [...layout.trebleNotes, ...layout.bassNotes],
-    })
-  }, [layout, onPlaybackLayoutChange])
+  }, [treblePart, bassPart, timeSig, keySig, initialTempo, tempoChanges, systemLayout, previewIds])
 
   // Re-render the grey cursor ghost only when the selected note params change.
   // Clef-independent glyph, so one render serves both staves.
@@ -647,7 +637,7 @@ export function GrandStaffCanvas({
         if (!measure) continue
         for (const id of ids) if (measure.notes.find(n => n.id === id)?.type === 'note') removedIds.push(id)
         // Remove marked notes entirely and shift the remainder left (no in-place rests).
-        const newNotes = normalizeMeasureRests(measure.notes.filter(n => !ids.has(n.id)), effectiveTimeSigAt(part.measures, mIdx, timeSig))
+        const newNotes = normalizeMeasureRests(measure.notes.filter(n => !ids.has(n.id)), effectiveTimeSigAt(part.measures, mIdx, timeSig), measure.id)
         edits.push({ partId: part.id, measureId: measure.id, notes: newNotes })
       }
     }
@@ -1528,8 +1518,11 @@ export function GrandStaffCanvas({
   })
 
   // Empty track: no notes placed in either stave (rests don't count). Show a friendly
-  // hint centered over the grand staff inviting the user to start playing.
+  // hint centered over the grand staff inviting the user to start playing. Suppressed in
+  // readOnly (review) mode: the staff is locked, so inviting a click would be a lie — and
+  // the still-empty original shouldn't nag while the AI's staged version sits beside it.
   const isEmptyTrack =
+    !readOnly &&
     (treblePart.measures.length > 0 || bassPart.measures.length > 0) &&
     treblePart.measures.every(m => m.notes.every(n => n.type !== 'note')) &&
     bassPart.measures.every(m => m.notes.every(n => n.type !== 'note'))

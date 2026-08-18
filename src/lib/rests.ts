@@ -1,4 +1,4 @@
-import type { Duration, NoteEvent, Rest, TimeSig } from '../types/score'
+import type { Duration, NoteEvent, Rest, TimeSig, Tuplet, VoiceNumber } from '../types/score'
 import { measureCapacity, noteBeatDuration } from './beats'
 
 /**
@@ -117,13 +117,17 @@ function strongestInterior(
   return best
 }
 
+// One emitted rest: its value plus where it starts, in sixteenth units from the measure start.
+// The start position is what makes its id reproducible (see `makeRest`).
+interface Piece { duration: Duration; dots: number; start: number }
+
 // Decompose silence over [start, end) (sixteenth units) into canonical rest values.
 function notateGap(
   start: number,
   end: number,
   grid: Map<number, number>,
   compound: boolean,
-): Array<{ duration: Duration; dots: number }> {
+): Piece[] {
   const span = end - start
   if (span <= 0) return []
 
@@ -133,7 +137,7 @@ function notateGap(
   // A single rest is allowed when its value exists AND it doesn't swallow a
   // boundary stronger than the one it starts on (that would hide a beat).
   if (isRepresentable(span, compound) && (interior === null || interior.level > startLevel)) {
-    return [REST_BY_UNITS[span]]
+    return [{ ...REST_BY_UNITS[span], start }]
   }
 
   if (interior !== null) {
@@ -146,16 +150,33 @@ function notateGap(
   // Fallback (not reachable for standard meters): peel off the largest value.
   for (const units of [16, 12, 8, 6, 4, 3, 2, 1]) {
     if (units <= span && isRepresentable(units, compound)) {
-      return [REST_BY_UNITS[units], ...notateGap(start + units, end, grid, compound)]
+      return [{ ...REST_BY_UNITS[units], start }, ...notateGap(start + units, end, grid, compound)]
     }
   }
   return []
 }
 
-// Rests are created with voice 1; callers that build a specific voice (the reducer's
-// per-voice normalization) re-stamp the voice on the result.
-function makeRest(duration: Duration, dots: number): Rest {
-  return { id: crypto.randomUUID(), type: 'rest', duration, dots, voice: 1 }
+/**
+ * Mint a rest with a REPRODUCIBLE id: `<prefix>:r<startUnits>`, where `startUnits` is its offset in
+ * sixteenths from the measure start. Callers pass a prefix identifying the measure and voice, so
+ * the id is a pure function of (where this rest sits) — no randomness.
+ *
+ * This matters because the reducer must be a pure function of (score, action): the AI pipeline
+ * applies each staged action THREE times — onto the agent loop's working copy (whose ids the model
+ * is told about and then targets in later calls), again to build the review preview, and again on
+ * approve. Minting with `crypto.randomUUID()` handed out a different id per replay, so a rest the
+ * model had been shown and then targeted (`placeRest near:`, `replaceWithRest`) resolved fine on
+ * the working copy and silently no-opped on approval — the user approved a batch and quietly did
+ * not get that edit. Same defect the `seed`/`idsFrom` machinery fixed for parts and measures.
+ *
+ * Uniqueness holds because at most one rest can begin at a given offset within one voice's
+ * timeline, and the prefix separates voices and measures.
+ *
+ * Rests are created with voice 1; callers that build a specific voice (see `normalizeRestsByVoice`)
+ * re-stamp the voice on the result.
+ */
+function makeRest(prefix: string, { duration, dots, start }: Piece): Rest {
+  return { id: `${prefix}:r${start}`, type: 'rest', duration, dots, voice: 1 }
 }
 
 /**
@@ -163,8 +184,13 @@ function makeRest(duration: Duration, dots: number): Rest {
  * expressed in canonical, beat-revealing form. Notes are preserved untouched
  * (same identity and order); only rest runs are recomputed. Total duration is
  * invariant, so note positions and measure fullness are unchanged.
+ *
+ * `idPrefix` scopes the reproducible ids of the rests this emits (see `makeRest`) — pass something
+ * that identifies the measure and voice being normalized. The default is only for callers that
+ * read the SHAPE of the result and discard it (e.g. `measureRestsAreCanonical`); anything that
+ * persists the result must pass a real prefix or rests from different bars will share ids.
  */
-export function normalizeMeasureRests(notes: NoteEvent[], timeSig: TimeSig): NoteEvent[] {
+export function normalizeMeasureRests(notes: NoteEvent[], timeSig: TimeSig, idPrefix = 'rest'): NoteEvent[] {
   const { grid, capacityUnits } = buildGrid(timeSig)
   const compound = isCompound(timeSig)
   const result: NoteEvent[] = []
@@ -197,16 +223,90 @@ export function normalizeMeasureRests(notes: NoteEvent[], timeSig: TimeSig): Not
     // Entire-measure silence → a single whole-rest glyph (only when the whole
     // rest's value equals the measure, i.e. capacity of 4 quarter-beats).
     if (runStart === 0 && runEnd === capacityUnits && i === 0 && j === notes.length && capacityUnits === 16) {
-      result.push(makeRest('whole', 0))
+      result.push(makeRest(idPrefix, { duration: 'whole', dots: 0, start: 0 }))
     } else {
       for (const piece of notateGap(runStart, Math.min(runEnd, capacityUnits), grid, compound)) {
-        result.push(makeRest(piece.duration, piece.dots))
+        result.push(makeRest(idPrefix, piece))
       }
     }
     i = j
   }
 
   return result
+}
+
+// ── per-voice application ───────────────────────────────────────────────────
+
+const VOICES: readonly VoiceNumber[] = [1, 2]
+
+/**
+ * A voice carrying tuplet members is EXEMPT from rest canonicalization: the rules above assume a
+ * dyadic beat grid, which doesn't hold inside a tuplet. `normalizeRestsByVoice` and
+ * `findRestViolations` share this predicate so the enforcer and the checker can never disagree
+ * about which voices are in scope.
+ */
+function isExempt(ofVoice: NoteEvent[], tuplets?: Tuplet[]): boolean {
+  if (!tuplets?.length) return false
+  const inTuplet = new Set(tuplets.flatMap(t => t.memberIds))
+  return ofVoice.some(ev => inTuplet.has(ev.id))
+}
+
+/**
+ * Canonicalize a measure's rests one voice at a time. Rest grouping walks a single linear
+ * timeline, so it MUST run per voice — otherwise it would merge/mis-group rests from two
+ * interleaved voices. Each voice is normalized independently and the result re-stamped with its
+ * voice (rests minted inside `normalizeMeasureRests` default to voice 1). The flat array comes
+ * back grouped voice-1-then-voice-2; renderer/ties don't depend on cross-voice order, and
+ * within-voice order is preserved.
+ *
+ * `idPrefix` should identify the MEASURE (the reducer passes `measure.id`); this scopes each
+ * voice's rest ids under it, so a rest's id is a pure function of (measure, voice, position) and
+ * stays identical across the AI pipeline's three replays of the same action.
+ */
+export function normalizeRestsByVoice(notes: NoteEvent[], ts: TimeSig, tuplets?: Tuplet[], idPrefix = 'rest'): NoteEvent[] {
+  const out: NoteEvent[] = []
+  for (const v of VOICES) {
+    const ofVoice = notes.filter(n => n.voice === v)
+    if (ofVoice.length === 0) continue
+    if (isExempt(ofVoice, tuplets)) { out.push(...ofVoice); continue }
+    for (const ev of normalizeMeasureRests(ofVoice, ts, `${idPrefix}:v${v}`)) {
+      out.push(ev.voice === v ? ev : { ...ev, voice: v })
+    }
+  }
+  return out
+}
+
+/**
+ * Voices whose rests are NOT in canonical form — empty means the measure satisfies the rest
+ * invariant. This is the assertion side of `normalizeRestsByVoice`: used to verify that a batch of
+ * edits (notably the AI's staged batch) left every bar it touched legal, and to target a repair.
+ */
+export function findRestViolations(notes: NoteEvent[], ts: TimeSig, tuplets?: Tuplet[]): VoiceNumber[] {
+  const bad: VoiceNumber[] = []
+  for (const v of VOICES) {
+    const ofVoice = notes.filter(n => n.voice === v)
+    if (ofVoice.length === 0 || isExempt(ofVoice, tuplets)) continue
+    if (!measureRestsAreCanonical(ofVoice, ts)) bad.push(v)
+  }
+  return bad
+}
+
+/**
+ * True when `notes` is ALREADY in canonical rest form for `timeSig` — i.e. it is a fixed point of
+ * `normalizeMeasureRests`, which is canonical and idempotent by construction. Defining the check
+ * this way means there is no second copy of the grouping rules to drift out of sync with the
+ * engine: whatever `normalizeMeasureRests` considers correct is, by definition, what passes.
+ *
+ * Compares SHAPE — the (type, duration, dots) sequence — not identity, because normalization mints
+ * fresh ids for the rests it emits. Expects a SINGLE voice's events (see `findRestViolations`).
+ */
+export function measureRestsAreCanonical(notes: NoteEvent[], timeSig: TimeSig): boolean {
+  const normalized = normalizeMeasureRests(notes, timeSig)
+  if (normalized.length !== notes.length) return false
+  return notes.every((ev, i) => {
+    const n = normalized[i]
+    return ev.type === n.type && ev.duration === n.duration && (ev.dots ?? 0) === (n.dots ?? 0)
+  })
 }
 
 /**
@@ -221,6 +321,7 @@ export function applyRestErase(
   notes: NoteEvent[],
   markedIds: Set<string>,
   timeSig: TimeSig,
+  idPrefix = 'rest',
 ): { notes: NoteEvent[]; redRestIds: string[] } {
   // Marked span union, in sixteenth units.
   const spans: Array<[number, number]> = []
@@ -231,14 +332,16 @@ export function applyRestErase(
     off += dur
   }
 
-  // Replace marked notes with placeholder rests of equal duration; keep the rest.
+  // Replace marked notes with placeholder rests of equal duration; keep the rest. These are
+  // scratch: the normalization below re-groups every plain rest run and mints the surviving ids,
+  // so these carry the erased note's own id only to stay deterministic and collision-free.
   const intermediate: NoteEvent[] = notes.map(ev =>
     markedIds.has(ev.id) && ev.type === 'note'
-      ? makeRest(ev.duration, ev.dots)
+      ? makeRest(`${idPrefix}:erase:${ev.id}`, { duration: ev.duration, dots: ev.dots, start: 0 })
       : ev,
   )
 
-  const result = normalizeMeasureRests(intermediate, timeSig)
+  const result = normalizeMeasureRests(intermediate, timeSig, idPrefix)
 
   // Collect rests whose span intersects the marked union.
   const intersects = (s: number, e: number) => spans.some(([a, b]) => s < b && a < e)
@@ -262,15 +365,18 @@ export function applyRestErase(
  * (e.g. a leftover beat after a half note becomes a half rest, not four 16ths).
  * Returns the input unchanged when the measure is already full (or overfull).
  */
-export function fillMeasureWithRests(notes: NoteEvent[], timeSig: TimeSig): NoteEvent[] {
+export function fillMeasureWithRests(notes: NoteEvent[], timeSig: TimeSig, idPrefix = 'rest'): NoteEvent[] {
   const occupied = notes.reduce((sum, n) => sum + noteBeatDuration(n), 0)
   let units = Math.round((measureCapacity(timeSig) - occupied) * U)
   if (units <= 0) return notes
 
+  // The padding rests are scratch — the normalization below re-groups the whole trailing run and
+  // mints the ids that actually survive. `pad` keys them by position so they stay deterministic.
   const padded = [...notes]
+  let pad = Math.round(occupied * U)
   for (const u of [16, 8, 4, 2, 1]) {           // whole, half, quarter, eighth, sixteenth
     const { duration, dots } = REST_BY_UNITS[u]
-    while (units >= u) { padded.push(makeRest(duration, dots)); units -= u }
+    while (units >= u) { padded.push(makeRest(`${idPrefix}:pad`, { duration, dots, start: pad })); units -= u; pad += u }
   }
-  return normalizeMeasureRests(padded, timeSig)
+  return normalizeMeasureRests(padded, timeSig, idPrefix)
 }

@@ -60,3 +60,17 @@ export function equals(a: Rational, b: Rational): boolean {
 export function lte(a: Rational, b: Rational): boolean {
   return a.num * b.den <= b.num * a.den
 }
+
+/** Sort comparator: negative when a < b, 0 when equal, positive when a > b. */
+export function cmp(a: Rational, b: Rational): number {
+  return a.num * b.den - b.num * a.den
+}
+
+/**
+ * Canonical string key for map lookup. `r()` reduces and forces a positive denominator, so two
+ * rationals are equal exactly when their keys match — which is what lets onsets from different
+ * parts (and different tuplet nestings) land in the same layout column without float rounding.
+ */
+export function key(a: Rational): string {
+  return `${a.num}/${a.den}`
+}

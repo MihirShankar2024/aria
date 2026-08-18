@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { renderStaff, type StaffLayout, type NoteGeometry } from '../../lib/vexflow/renderer'
+import { renderStaff, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
 import { staffYToPitch, staffStepToY, noteHasPitchAtStaffY, STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
 import { measureBeatCount, measureCapacity, isMeasureFull, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
 import type { TupletSpec } from './PolyrhythmPicker'
 import { getClipboard, cloneWithFreshIds } from './clipboard'
 import { InsertStaff } from './InsertStaff'
 import type { ScrollSync } from '../../hooks/useScrollSync'
-import type { PlaybackLayout } from '../../hooks/usePlaybackScroll'
 import { slurHandlePoints, slurArcPath, hitSlurHandle, slurEditPatch, SLUR_HANDLE_R, type SlurEdit } from './slurEditing'
 import { hitGlyphHandle, GLYPH_HANDLE_R, type GlyphEdit } from './accidentalEditing'
 import { useDeleteTrail, TRAIL_MS, type PendingRest } from './useDeleteTrail'
@@ -111,7 +110,7 @@ interface StaffCanvasProps {
   advanceOnPlace?: boolean
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
-  forcedStaveWidths?: number[]
+  systemLayout?: SystemLayout
   scrollSync?: ScrollSync
   pendingRestIds?: Set<string>
   isSelectMode?: boolean
@@ -136,7 +135,6 @@ interface StaffCanvasProps {
   /** Reports the keyboard cursor (insertion point) as a semantic location, for the AI's "act here". */
   onCursorChange?: (cursor: { partId: string; measureNumber: number; eventId?: string } | null) => void
   onRestsCommitted?: (pending: PendingRest[]) => void
-  onPlaybackLayoutChange?: (layout: PlaybackLayout) => void
 }
 
 // A chosen insertion point: insert before measure.notes[gapIndex] in measure `measureIndex`.
@@ -213,7 +211,7 @@ export function StaffCanvas({
   advanceOnPlace = true,
   initialTempo,
   tempoChanges = [],
-  forcedStaveWidths,
+  systemLayout,
   scrollSync,
   pendingRestIds,
   isSelectMode = false,
@@ -232,7 +230,6 @@ export function StaffCanvas({
   onInsertComplete,
   onPlaceFailed,
   onCursorChange,
-  onPlaybackLayoutChange,
 }: StaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -362,19 +359,14 @@ export function StaffCanvas({
         staveY: STAVE_Y,
         initialTempo,
         tempoChanges,
-        forcedStaveWidths,
+        systemLayout,
         previewIds,
       })
       setLayout(result)
     } catch (err) {
       console.error('Staff render failed', err)
     }
-  }, [displayMeasures, timeSig, displayKeySig, clef, ties, initialTempo, tempoChanges, forcedStaveWidths, previewIds])
-
-  useEffect(() => {
-    if (!layout || !onPlaybackLayoutChange) return
-    onPlaybackLayoutChange({ measures: layout.measures, notes: layout.notes })
-  }, [layout, onPlaybackLayoutChange])
+  }, [displayMeasures, timeSig, displayKeySig, clef, ties, initialTempo, tempoChanges, systemLayout, previewIds])
 
   // Re-render the grey cursor ghost only when the selected note params change.
   // Suppressed in every non-placement mode (no held note to preview there).
@@ -959,7 +951,7 @@ export function StaffCanvas({
       const measure = measures[mIdx]
       if (!measure) continue
       for (const id of ids) if (measure.notes.find(n => n.id === id)?.type === 'note') removedIds.push(id)
-      const notes = normalizeMeasureRests(measure.notes.filter(n => !ids.has(n.id)), effectiveTimeSigAt(measures, mIdx, timeSig))
+      const notes = normalizeMeasureRests(measure.notes.filter(n => !ids.has(n.id)), effectiveTimeSigAt(measures, mIdx, timeSig), measure.id)
       edits.push({ partId, measureId: measure.id, notes })
     }
     if (edits.length === 0) return
@@ -1526,8 +1518,11 @@ export function StaffCanvas({
   })
 
   // Empty track: no notes placed anywhere (rests don't count). Show a friendly hint
-  // centered over the staff inviting the user to start playing.
-  const isEmptyTrack = measures.length > 0 && measures.every(m => m.notes.every(n => n.type !== 'note'))
+  // centered over the staff inviting the user to start playing. Suppressed in readOnly
+  // (review) mode: the staff is locked, so inviting a click would be a lie — and the
+  // still-empty original shouldn't nag while the AI's staged version sits beside it.
+  const isEmptyTrack =
+    !readOnly && measures.length > 0 && measures.every(m => m.notes.every(n => n.type !== 'note'))
 
   // Tempo mark overlays — rendered above the stave.
   const tempoOverlays = layout?.tempoMarks.map(tm => {

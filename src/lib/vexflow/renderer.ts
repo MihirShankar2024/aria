@@ -16,10 +16,12 @@ import {
   StaveConnector,
   MetricsDefaults,
 } from 'vexflow'
-import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, Part, GlyphOffset, VoiceNumber, Tuplet as TupletDef, ArticulationType } from '../../types/score'
-import { measureCapacity, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeats, displayTupletRatio } from '../beats'
+import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, GlyphOffset, VoiceNumber, Tuplet as TupletDef, ArticulationType } from '../../types/score'
+import { measureCapacity, measureCapacityR, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeatsR, displayTupletRatio } from '../beats'
+import { type Rational, r as rat, add as radd, key as rkey } from '../rational'
 import { newPitchId } from '../pitch'
 import { computeCurvePlacement } from './curvePlacement'
+import { buildColumns, minWidthOf, columnIndex, type ColumnExtent, type MeasureColumns } from './columns'
 
 const NOTE_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B']
 
@@ -81,6 +83,13 @@ function flattenedEndpointYs(
 }
 
 // Layout constants
+const R_ZERO = rat(0)
+/**
+ * Shared Stave construction options. Signature glyph widths scale with staff line spacing, so the
+ * headless probe staves that MEASURE the note-start offset must use exactly the same options as the
+ * staves that get drawn — otherwise the measured offset is wrong and every note shifts.
+ */
+const STAVE_OPTIONS = { spacingBetweenLinesPx: 14 }
 const LEFT_MARGIN = 10
 const RIGHT_MARGIN = 10
 const NOTE_PAD = 24
@@ -138,10 +147,6 @@ function noteHeadXs(vn: StaveNote, ax: number): number[] {
   return [ax]
 }
 
-// Min clear gap (px) we guarantee between a note's right edge and the next note's
-// left-side accidentals — VexFlow's own minimum is too tight for dense clusters.
-const ACC_GAP = 8
-
 // Horizontal extents of a note's full glyph — left-side accidentals/displaced heads,
 // and right-side dots/displaced heads — relative to its notehead anchor (getAbsoluteX).
 // Valid only after the owning voice has been formatted. Mirrors VexFlow's own
@@ -158,35 +163,42 @@ function noteExtents(vn: StaveNote): { accLeft: number; rightExt: number } {
   }
 }
 
-// Note-area width that guarantees no adjacent pair's glyphs (incl. accidentals and
-// displaced noteheads) overlap, enforcing ACC_GAP between them plus a leading/trailing
-// allowance for the outer notes' own glyphs. Falls back to VexFlow's vexMin when richer.
-function accidentalAwareMinWidth(realNotes: StaveNote[], voices: Voice[], vexMin: number): number {
-  if (realNotes.length === 0) return vexMin
+/**
+ * Glyph extents of every real note in a built measure, keyed by exact onset — one staff's
+ * contribution to the system's shared column table.
+ *
+ * `noteExtents` reads VexFlow metrics, which only exist after formatting, so the voices are
+ * formatted here against a probe stave. The probe uses STAVE_OPTIONS so its accidental column
+ * layout matches what the draw pass will produce — the rods computed here decide the column
+ * positions the draw pass then pins notes to, so the two must agree.
+ */
+function extentsOf(built: BuiltMeasure, clef: Clef): ColumnExtent[] {
+  if (built.realNotes.length === 0) return []
   try {
-    // getMetrics() requires pre-formatted voices; format at the bare minimum first.
-    new Formatter().joinVoices(voices).format(voices, vexMin)
+    const probe = new Stave(0, 0, PROBE_WIDTH, STAVE_OPTIONS)
+    probe.addClef(clef)
+    built.voices.forEach(v => {
+      v.getTickables().forEach(t => t.setStave(probe))
+      new Formatter().joinVoices([v]).format([v], PROBE_WIDTH)
+    })
   } catch {
-    return vexMin
+    // Metrics unavailable — fall back to zero extents so layout still proceeds.
+    return built.onsets.map(onset => ({ onset, accLeft: 0, rightExt: 0 }))
   }
-  const ext = realNotes.map(noteExtents)
-  let floor = ext[0].accLeft
-  for (let i = 0; i < realNotes.length - 1; i++) {
-    floor += ext[i].rightExt + ACC_GAP + ext[i + 1].accLeft
-  }
-  floor += ext[ext.length - 1].rightExt
-  return Math.max(vexMin, Math.ceil(floor))
+  return built.realNotes.map((vn, i) => {
+    const { accLeft, rightExt } = noteExtents(vn)
+    return { onset: built.onsets[i], accLeft, rightExt }
+  })
 }
 
-// Per-measure note-area sizing from a built voice: the hard minimum (accidental-aware,
-// the collision floor) and the blended-down "raw" preferred width. The MAX_NOTE_AREA cap
-// is lifted to the floor when accidental clearance demands more than 400px.
-function rawWidthFromVoice(realNotes: StaveNote[], voices: Voice[]): { min: number; raw: number } {
-  const vexMin = new Formatter().joinVoices(voices).preCalculateMinTotalWidth(voices)
-  const min = accidentalAwareMinWidth(realNotes, voices, vexMin)
+/**
+ * Preferred note-area width for a measure, from its collision floor. Content-proportional: a busy
+ * measure asks for more room than a sparse one, capped so no single measure runs away.
+ */
+function preferredWidth(min: number): number {
   const cap = Math.max(MAX_NOTE_AREA, Math.ceil(min))
   const preferred = snapUp(Math.min(Math.max(Math.ceil(min * SPACING_FACTOR), MIN_NOTE_AREA), cap), SNAP_STEP)
-  return { min, raw: Math.max(preferred, Math.ceil(min)) }
+  return Math.max(preferred, Math.ceil(min))
 }
 
 // Faint guide lines two positions above and below the staff, so high/low notes
@@ -208,18 +220,74 @@ function drawLedgerGuides(ctx: ReturnType<InstanceType<typeof Renderer>['getCont
   ctx.restore()
 }
 
-// Per-measure raw note-area widths (and the VexFlow minimums) for one staff —
-// the busiest-content sizing used for both single-staff and system-wide layout.
-function computeColumnWidths(measures: Measure[], effTimeSigs: TimeSig[], clef: Clef = 'treble'): { raws: number[]; mins: number[] } {
-  const mins: number[] = []
-  const raws = measures.map((m, i) => {
-    const { realNotes, voices } = buildMeasure(m, effTimeSigs[i] ?? effTimeSigs[effTimeSigs.length - 1], clef)
-    if (voices.length === 0) { mins.push(0); return MIN_NOTE_AREA }
-    const { min, raw } = rawWidthFromVoice(realNotes, voices)
-    mins.push(min)
-    return raw
+/**
+ * The clef/key/time glyphs a measure shows, as plain data. Extracted so the headless probe that
+ * MEASURES the note-start offset and the pass that actually DRAWS the stave apply byte-identical
+ * decorations — if they diverged, every note on that staff would sit at the wrong x.
+ */
+export interface StaveDecorSpec {
+  clef?: Clef
+  keySig?: { key: string; cancel?: string }   // cancel = courtesy naturals from the previous key
+  timeSig?: string
+}
+
+/** Per-measure decorations from the effective-signature walk. */
+export function decorSpecsFor(effKeySigs: KeySig[], effTimeSigs: TimeSig[], clef: Clef): StaveDecorSpec[] {
+  return effKeySigs.map((curKey, i) => {
+    const curTs = effTimeSigs[i]
+    if (i === 0) {
+      return {
+        clef,
+        // Skip 'C' so C major doesn't draw an empty key signature.
+        keySig: curKey.fifths !== 0 ? { key: fifthsToVexKey(curKey.fifths) } : undefined,
+        timeSig: `${curTs.beats}/${curTs.beatType}`,
+      }
+    }
+    const prevKey = effKeySigs[i - 1]
+    const prevTs = effTimeSigs[i - 1]
+    const keyChanged = !!prevKey && prevKey.fifths !== curKey.fifths
+    const tsChanged = !!prevTs && (prevTs.beats !== curTs.beats || prevTs.beatType !== curTs.beatType)
+    return {
+      keySig: keyChanged
+        ? { key: fifthsToVexKey(curKey.fifths), cancel: fifthsToVexKey(prevKey.fifths) }
+        : undefined,
+      timeSig: tsChanged ? `${curTs.beats}/${curTs.beatType}` : undefined,
+    }
   })
-  return { raws, mins }
+}
+
+/**
+ * Apply a decoration spec to a stave. The ONLY place addClef/addKeySignature/addTimeSignature is
+ * called, so measurement and drawing can never drift apart. `onAdded` fires right after each glyph
+ * so the draw pass can mark it as an AI preview (which reads the last-added modifier).
+ */
+export function applyStaveDecor(
+  stave: Stave,
+  spec: StaveDecorSpec,
+  onAdded?: (kind: 'clef' | 'keySig' | 'timeSig') => void,
+): void {
+  if (spec.clef) {
+    stave.addClef(spec.clef)
+    onAdded?.('clef')
+  }
+  if (spec.keySig) {
+    stave.addKeySignature(spec.keySig.key, spec.keySig.cancel)
+    onAdded?.('keySig')
+  }
+  if (spec.timeSig) {
+    stave.addTimeSignature(spec.timeSig)
+    onAdded?.('timeSig')
+  }
+}
+
+/**
+ * Distance from a stave's left edge to where its notes begin, measured headlessly. `getNoteStartX()`
+ * triggers `Stave.format()`, which is pure glyph-metric arithmetic and needs no render context.
+ */
+function probeNoteStartOffset(spec: StaveDecorSpec, staveWidth: number): number {
+  const probe = new Stave(0, 0, staveWidth, STAVE_OPTIONS)
+  applyStaveDecor(probe, spec)
+  return probe.getNoteStartX()
 }
 
 function decorForMeasure(effKs: KeySig[], effTs: TimeSig[], i: number, isGrand: boolean): number {
@@ -234,42 +302,128 @@ function decorForMeasure(effKs: KeySig[], effTs: TimeSig[], i: number, isGrand: 
 }
 
 /**
- * Compute one shared stave-width per measure index across ALL parts so barlines
- * line up vertically across every staff (standard system engraving). Each column
- * is still sized to its busiest content — only now "busiest" is taken across all
- * parts — preserving our content-based, blended sizing principle.
+ * One staff as the layout pass sees it — exactly what will be drawn, in DISPLAY space.
+ *
+ * It must carry the display key signature, not the concert one: `StaffCanvas` renders
+ * `transposeKeySigForDisplay(keySig, instrument)`, so a Bb trumpet in a sharp key draws a wider
+ * signature than the flute above it. The measured note-start offset is only correct if the layout
+ * pass sees the same signature the draw pass does.
  */
-export function computeSystemStaveWidths(parts: Part[], globalTimeSig: TimeSig, globalKeySig: KeySig): number[] {
-  const count = parts.reduce((mx, p) => Math.max(mx, p.measures.length), 0)
-  if (count === 0) return []
+export interface StaffSpec {
+  measures: Measure[]
+  keySig: KeySig
+  timeSig: TimeSig
+  clef: Clef
+  /** Grand-staff members carry the extra brace allowance on measure 0. */
+  isGrand?: boolean
+}
 
-  const perPart = parts.map(part => {
-    const effTs = part.measures.map((_, i) => effectiveTimeSigAt(part.measures, i, globalTimeSig))
-    const effKs = part.measures.map((_, i) => effectiveKeySigAt(part.measures, i, globalKeySig))
-    const { raws, mins } = computeColumnWidths(part.measures, effTs, part.clef)
-    return { isGrand: !!part.grandStaffPartnerId, effTs, effKs, raws, mins }
+export interface SystemLayout {
+  measureCount: number
+  /** Shared outer stave width per measure index, so barlines align across every staff. */
+  staveWidths: number[]
+  /** Shared distance from a stave's left edge to its note area, so notes align. */
+  noteStartOffsets: number[]
+  /** Shared note-area width per measure index — identical on every staff, by construction. */
+  usableWidths: number[]
+  /** Absolute x of each measure's left edge. */
+  measureX: number[]
+  /** The shared rhythmic grid per measure index — same onsets, same x, on every staff. */
+  columns: MeasureColumns[]
+  totalWidth: number
+}
+
+// Note-start depends only on left-side modifiers, so the probe's own width is irrelevant.
+const PROBE_WIDTH = 500
+
+/**
+ * Compute the system-wide layout: one stave width, one note-start offset and one note-area width per
+ * measure index, shared by every staff. This is what makes barlines AND notes line up vertically.
+ *
+ * Each column is still sized to its busiest content — only now "busiest" is taken across all staves.
+ */
+export function buildSystemLayout(staves: StaffSpec[]): SystemLayout {
+  const measureCount = staves.reduce((mx, st) => Math.max(mx, st.measures.length), 0)
+  if (measureCount === 0) {
+    return { measureCount: 0, staveWidths: [], noteStartOffsets: [], usableWidths: [], measureX: [], columns: [], totalWidth: LEFT_MARGIN + RIGHT_MARGIN }
+  }
+
+  const perStaff = staves.map(st => {
+    const effTs = st.measures.map((_, i) => effectiveTimeSigAt(st.measures, i, st.timeSig))
+    const effKs = st.measures.map((_, i) => effectiveKeySigAt(st.measures, i, st.keySig))
+    const built = st.measures.map((m, i) => buildMeasure(m, effTs[i], st.clef))
+    return {
+      isGrand: !!st.isGrand,
+      effTs,
+      effKs,
+      extents: built.map(b => extentsOf(b, st.clef)),
+      capacities: built.map(b => b.capacity),
+      decorSpecs: decorSpecsFor(effKs, effTs, st.clef),
+    }
   })
 
-  const syncRaw: number[] = []
-  const syncMin: number[] = []
-  for (let i = 0; i < count; i++) {
-    let r = MIN_NOTE_AREA, m = 0
-    for (const pp of perPart) {
-      r = Math.max(r, pp.raws[i] ?? MIN_NOTE_AREA)
-      m = Math.max(m, pp.mins[i] ?? 0)
-    }
-    syncRaw.push(r); syncMin.push(m)
+  // Cause B, step 1: at each measure index, pool every staff's onsets and glyph extents. The
+  // resulting collision floor is the cross-staff UNION's floor — a bar holding a whole note in the
+  // flute and sixteenths in the violin is sized for the violin, which per-part sizing never was.
+  const extentsPerMeasure: ColumnExtent[][][] = []
+  const capacities: Rational[] = []
+  const mins: number[] = []
+  for (let i = 0; i < measureCount; i++) {
+    const pooled = perStaff.map(ps => ps.extents[i] ?? [])
+    extentsPerMeasure.push(pooled)
+    // Capacity is the meter, identical for every staff of a system; take the first that has one.
+    capacities.push(perStaff.map(ps => ps.capacities[i]).find(c => c && c.num > 0) ?? R_ZERO)
+    mins.push(minWidthOf(pooled))
   }
-  const maxWidth = Math.max(...syncRaw)
-  const noteAreaWidths = syncRaw.map((w, i) =>
-    Math.max(Math.round(w + BLEND_FACTOR * (maxWidth - w)), Math.ceil(syncMin[i])),
+
+  const raws = mins.map(m => (m > 0 ? preferredWidth(m) : MIN_NOTE_AREA))
+  const maxWidth = Math.max(...raws)
+  const noteAreaWidths = raws.map((w, i) =>
+    Math.max(Math.round(w + BLEND_FACTOR * (maxWidth - w)), Math.ceil(mins[i])),
   )
 
-  return noteAreaWidths.map((w, i) => {
-    let decor = 0
-    for (const pp of perPart) decor = Math.max(decor, decorForMeasure(pp.effKs, pp.effTs, i, pp.isGrand))
-    return w + NOTE_PAD + decor
+  // Cause A: the shared note-start is the widest signature area any staff needs at this measure.
+  const noteStartOffsets: number[] = []
+  for (let i = 0; i < measureCount; i++) {
+    let offset = 0
+    for (const ps of perStaff) {
+      const spec = ps.decorSpecs[i]
+      if (spec) offset = Math.max(offset, probeNoteStartOffset(spec, PROBE_WIDTH))
+    }
+    noteStartOffsets.push(offset)
+  }
+
+  // The decoration allowance is a generous upper bound; the measured offset is the truth. Taking the
+  // max of both keeps existing widths while guaranteeing the note area never shrinks when a real
+  // seven-accidental signature outgrows the FIRST_MEASURE_ALLOWANCE guess.
+  const staveWidths = noteAreaWidths.map((w, i) => {
+    let allowance = 0
+    for (const ps of perStaff) allowance = Math.max(allowance, decorForMeasure(ps.effKs, ps.effTs, i, ps.isGrand))
+    return w + NOTE_PAD + Math.max(allowance, noteStartOffsets[i] + POST_DECOR_PAD)
   })
+
+  // Measure the note area the same way the draw pass will, rather than assuming the end inset.
+  // Because stave width AND note-start are both shared, this is identical on every staff — which is
+  // exactly what lets one table of px offsets position notes on all of them.
+  const usableWidths = staveWidths.map((width, i) => {
+    const probe = new Stave(0, 0, width, STAVE_OPTIONS)
+    probe.setNoteStartX(noteStartOffsets[i])
+    return Math.max(probe.getNoteEndX() - probe.getNoteStartX() - NOTE_PAD, 1)
+  })
+
+  // Cause B, step 2: solve each measure's shared rhythmic grid into its final note area.
+  const columns = extentsPerMeasure.map((pooled, i) =>
+    buildColumns(pooled, capacities[i], usableWidths[i]),
+  )
+
+  const measureX: number[] = []
+  let x = LEFT_MARGIN
+  for (const w of staveWidths) {
+    measureX.push(x)
+    x += w
+  }
+
+  return { measureCount, staveWidths, noteStartOffsets, usableWidths, measureX, columns, totalWidth: x + RIGHT_MARGIN }
 }
 
 export function midiToPitch(midi: number): Pitch {
@@ -509,8 +663,8 @@ function collectIntraChordAccidentalConflicts(
 interface BuiltMeasure {
   realNotes: StaveNote[]          // every real note across voices, concatenated v1-then-v2
   events: NoteEvent[]             // source events, parallel 1:1 with realNotes
-  onsets: number[]                // sounded onset (quarter-note beats from measure start), parallel to realNotes
-  capacityBeats: number           // measure capacity in quarter-note beats (the onset→x denominator)
+  onsets: Rational[]              // sounded onset (quarter-note beats from measure start), parallel to realNotes
+  capacity: Rational              // measure capacity in quarter-note beats (the onset→x denominator)
   voices: Voice[]                 // one VexFlow Voice per occupied voice
   voiceRealNotes: StaveNote[][]   // real notes per voice, parallel to `voices` (for beams)
   voiceBeamGroups: StaveNote[][][] // per voice, beamable segments split at tuplet boundaries
@@ -518,7 +672,7 @@ interface BuiltMeasure {
   tuplets: Tuplet[]               // VexFlow tuplet objects to draw after formatting
 }
 
-const EMPTY_BUILT: BuiltMeasure = { realNotes: [], events: [], onsets: [], capacityBeats: 0, voices: [], voiceRealNotes: [], voiceBeamGroups: [], voiceNumbers: [], tuplets: [] }
+const EMPTY_BUILT: BuiltMeasure = { realNotes: [], events: [], onsets: [], capacity: R_ZERO, voices: [], voiceRealNotes: [], voiceBeamGroups: [], voiceNumbers: [], tuplets: [] }
 
 // Split one voice's real notes into contiguous beamable segments, breaking at every
 // change of tuplet membership. Beams must not cross a tuplet boundary or join notes of
@@ -587,7 +741,7 @@ function buildMeasure(measure: Measure, timeSig: TimeSig, clef: Clef = 'treble')
   const multi = voiceNumbers.length > 1
   const realNotes: StaveNote[] = []
   const events: NoteEvent[] = []
-  const onsets: number[] = []
+  const onsets: Rational[] = []
   const voices: Voice[] = []
   const voiceRealNotes: StaveNote[][] = []
   const voiceBeamGroups: StaveNote[][][] = []
@@ -608,69 +762,49 @@ function buildMeasure(measure: Measure, timeSig: TimeSig, clef: Clef = 'treble')
     voiceBeamGroups.push(beamSegments(evs, vexNotes, measure.tuplets))
     realNotes.push(...vexNotes)
     events.push(...evs)
-    // Sounded onset (tuplet-scaled) of each event within this voice, accumulated exactly.
-    let acc = 0
+    // Sounded onset (tuplet-scaled) of each event within this voice, accumulated exactly. Rationals,
+    // not floats: three triplet quarters must land on 0, 1/3, 2/3 and sum to exactly 1 so that the
+    // same beat in a different part produces a byte-identical column key (see `key` in rational.ts).
+    let acc = R_ZERO
     for (const ev of evs) {
       onsets.push(acc)
-      acc += eventBeats(ev, measure.tuplets)
+      acc = radd(acc, eventBeatsR(ev, measure.tuplets))
     }
     tuplets.push(...buildVexTuplets(evs, vexNotes, measure.tuplets, multi ? v : undefined))
   }
-  return { realNotes, events, onsets, capacityBeats: measureCapacity(timeSig), voices, voiceRealNotes, voiceBeamGroups, voiceNumbers, tuplets }
+  return { realNotes, events, onsets, capacity: measureCapacityR(timeSig), voices, voiceRealNotes, voiceBeamGroups, voiceNumbers, tuplets }
 }
 
-// Re-space a multi-voice measure so notes sit at x proportional to their sounded onset:
-// shared beats line up exactly (same onset → same x) and everything else is spaced evenly
-// by time. VexFlow's own cross-voice formatter keys tick contexts by reduced-fraction
-// numerator, which collapses to incomparable scales once a tuplet meets a plain voice (and
-// can even merge two distinct onsets onto one context), so independent polyrhythms there
-// render with notes out of time order. We sidestep that entirely: each voice is formatted
-// in isolation (its own contexts are monotonic and never collide), then every note's tick
-// context is pinned to a time-proportional x here. Onsets are taken from our exact rational
-// beat engine, so any combination of polyrhythms across the two voices is handled.
-//
-// A minimum-gap pass (matching the column's accidental-aware min width, which already sums
-// every note's extent) keeps near-simultaneous notes from overlapping without overflowing
-// the measure. Groups of notes that share an onset are kept together so shared beats stay
-// aligned even when nudged.
-function applyOnsetProportionalLayout(built: BuiltMeasure, formatWidth: number): void {
-  const { realNotes, onsets, capacityBeats } = built
-  if (realNotes.length === 0 || capacityBeats <= 0) return
+/**
+ * Pin every note of a measure to the SYSTEM-WIDE column at its sounded onset.
+ *
+ * This is what makes parts line up. A tick context's x is relative to the stave's note-start, and
+ * the note-start is shared across the system (see `buildSystemLayout`), so
+ * `getAbsoluteX() = tickContext.getX() + stave.getNoteStartX() + Stave.padding` is identical on
+ * every staff for a given column. Same onset, same x — in every part, and in both staves of a grand
+ * staff.
+ *
+ * VexFlow's own formatter cannot do this: it keys tick contexts by reduced-fraction numerator, which
+ * collapses to incomparable scales once a tuplet meets a plain voice, and in any case only ever sees
+ * the voices of one staff. So each voice is formatted in isolation first — that resolves accidental
+ * columns, displaced noteheads, dots and stems — and then the x it chose is overwritten here.
+ */
+function applyColumnLayout(built: BuiltMeasure, table: MeasureColumns): void {
+  const { realNotes, onsets } = built
+  if (realNotes.length === 0 || table.columns.length === 0) return
+  const index = columnIndex(table.columns)
 
-  // Group note indices by exact sounded onset (rounded to absorb float noise).
-  const groups = new Map<number, number[]>()
-  onsets.forEach((o, i) => {
-    const key = Math.round(o * 1e6) / 1e6
-    const g = groups.get(key)
-    if (g) g.push(i)
-    else groups.set(key, [i])
+  realNotes.forEach((vn, i) => {
+    const at = index.get(rkey(onsets[i]))
+    if (at === undefined) return   // onset absent from the table — leave the isolated format's x
+    vn.getTickContext().setX(table.columns[at].dx)
   })
-  const onsetKeys = [...groups.keys()].sort((a, b) => a - b)
-
-  // Left inset so the earliest group's leading accidentals stay inside the note area.
-  const firstIdxs = groups.get(onsetKeys[0]) ?? []
-  const leftPad = Math.max(0, ...firstIdxs.map(i => noteExtents(realNotes[i]).accLeft))
-  const usable = Math.max(formatWidth - leftPad, 1)
-
-  let prevRight = -Infinity
-  for (const onset of onsetKeys) {
-    const idxs = groups.get(onset)!
-    const maxLeft = Math.max(0, ...idxs.map(i => noteExtents(realNotes[i]).accLeft))
-    let x = leftPad + (onset / capacityBeats) * usable
-    if (x - maxLeft < prevRight + ACC_GAP) x = prevRight + ACC_GAP + maxLeft
-    let groupRight = -Infinity
-    for (const i of idxs) {
-      realNotes[i].getTickContext().setX(x)
-      groupRight = Math.max(groupRight, x + noteExtents(realNotes[i]).rightExt)
-    }
-    prevRight = groupRight
-  }
 }
 
 // Format every voice of a built measure, draw them, generate per-voice beams, apply glyph
-// nudges, and collect geometry. Shared by single-staff and grand-staff rendering. A single
-// voice uses VexFlow's native layout; multi-voice measures are formatted per-voice and then
-// re-spaced by sounded onset (see applyOnsetProportionalLayout) so polyrhythms align.
+// nudges, and collect geometry. Shared by single-staff and grand-staff rendering. Every measure
+// takes the same route: each voice is formatted in isolation to resolve its accidentals and stems,
+// then `applyColumnLayout` pins each note to the system's shared rhythmic column.
 function formatDrawCollect(
   built: BuiltMeasure,
   stave: Stave,
@@ -678,6 +812,7 @@ function formatDrawCollect(
   idx: number,
   staveY: number,
   noteAreaWidth: number,
+  table: MeasureColumns,
   out: {
     vexById: Map<string, StaveNote>
     noteGeometry: NoteGeometry[]
@@ -695,14 +830,12 @@ function formatDrawCollect(
   voices.forEach(v => v.getTickables().forEach(t => t.setStave(stave)))
   const formatWidth = stave.getNoteEndX() - stave.getNoteStartX() - NOTE_PAD
   const targetWidth = Math.max(noteAreaWidth, formatWidth)
-  if (multi) {
-    // Format each voice in isolation (clean monotonic contexts), then pin every note to a
-    // time-proportional x so independent polyrhythms align on shared beats.
-    voices.forEach(v => new Formatter().joinVoices([v]).format([v], targetWidth))
-    applyOnsetProportionalLayout(built, formatWidth)
-  } else {
-    new Formatter().joinVoices(voices).format(voices, targetWidth)
-  }
+  // ONE path for every measure — single-voice, multi-voice, treble and bass. Format each voice
+  // alone so its accidentals, dots and stems resolve, then let the system's shared column table
+  // decide x. Keeping VexFlow's native x for single-voice measures is precisely what used to make
+  // a one-voice staff disagree with a two-voice staff playing the same rhythm.
+  voices.forEach(v => new Formatter().joinVoices([v]).format([v], targetWidth))
+  applyColumnLayout(built, table)
 
   // Beam per segment so beams never cross a tuplet boundary (segments are split there).
   const beams = voiceBeamGroups.flatMap((segments, vi) =>
@@ -859,7 +992,8 @@ export interface RenderScoreOptions {
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
   // Pre-computed stave widths (used for synchronized grand staff columns).
-  forcedStaveWidths?: number[]
+  /** System-wide layout shared by every staff. Omit for isolated scratch renders. */
+  systemLayout?: SystemLayout
   // Event/tie ids the AI proposed this turn (staged): drawn violet as an optimistic preview.
   previewIds?: Set<string>
 }
@@ -874,7 +1008,7 @@ export function renderStaff({
   staveY = 48,
   initialTempo,
   tempoChanges = [],
-  forcedStaveWidths,
+  systemLayout,
   previewIds,
 }: RenderScoreOptions): StaffLayout {
   container.innerHTML = ''
@@ -885,38 +1019,14 @@ export function renderStaff({
   const effTimeSigs = measures.map((_, i) => effectiveTimeSigAt(measures, i, timeSig))
   const effKeySigs  = measures.map((_, i) => effectiveKeySigAt(measures, i, keySig))
 
-  // Pass 1 — build voices and compute note-area widths.
+  // Pass 1 — build voices, and take the system-wide layout. When no system is supplied (the
+  // scratch renders: ghost note, insert staff, smoke test) this staff IS the system — a degenerate
+  // one-staff case of exactly the same computation, so there is only ever one code path.
   const built = measures.map((m, i) => buildMeasure(m, effTimeSigs[i], clef))
-  const vexMins: number[] = []
-  const rawWidths = built.map(({ realNotes, voices }) => {
-    if (voices.length === 0) { vexMins.push(0); return MIN_NOTE_AREA }
-    const { min, raw } = rawWidthFromVoice(realNotes, voices)
-    vexMins.push(min)
-    return raw
-  })
-
-  const maxWidth = Math.max(...rawWidths)
-  const noteAreaWidths = rawWidths.map((w, i) => {
-    const blended = Math.round(w + BLEND_FACTOR * (maxWidth - w))
-    return Math.max(blended, Math.ceil(vexMins[i]))
-  })
-
-  // Compute decoration allowance per measure.
-  const decorAllowance = measures.map((_, i) => {
-    if (i === 0) return FIRST_MEASURE_ALLOWANCE + POST_DECOR_PAD
-    const prevKey = effKeySigs[i - 1]
-    const curKey  = effKeySigs[i]
-    const prevTs  = effTimeSigs[i - 1]
-    const curTs   = effTimeSigs[i]
-    const keyChanged = prevKey.fifths !== curKey.fifths
-    const tsChanged  = prevTs.beats !== curTs.beats || prevTs.beatType !== curTs.beatType
-    const hasDecor = keyChanged || tsChanged
-    return (keyChanged ? KEY_CHANGE_ALLOWANCE : 0) + (tsChanged ? TIME_CHANGE_ALLOWANCE : 0) + (hasDecor ? POST_DECOR_PAD : 0)
-  })
-
-  const staveWidths: number[] = forcedStaveWidths
-    ? forcedStaveWidths.slice(0, measures.length)
-    : measures.map((_, idx) => noteAreaWidths[idx] + NOTE_PAD + decorAllowance[idx])
+  const sys = systemLayout ?? buildSystemLayout([{ measures, keySig, timeSig, clef }])
+  const staveWidths: number[] = sys.staveWidths.slice(0, measures.length)
+  const noteStartOffsets = sys.noteStartOffsets
+  const decorSpecs = decorSpecsFor(effKeySigs, effTimeSigs, clef)
 
   const totalWidth = LEFT_MARGIN + staveWidths.reduce((a, b) => a + b, 0) + RIGHT_MARGIN
   renderer.resize(totalWidth, STAFF_HEIGHT)
@@ -932,44 +1042,38 @@ export function renderStaff({
   let x = LEFT_MARGIN
 
   measures.forEach((measure, idx) => {
-    const staveWidth  = staveWidths[idx]
-    const effTimeSig  = effTimeSigs[idx]
-    const effKeySig   = effKeySigs[idx]
-    const prevKeySig  = idx > 0 ? effKeySigs[idx - 1] : null
-    const prevTimeSig = idx > 0 ? effTimeSigs[idx - 1] : null
+    const staveWidth = staveWidths[idx]
+    const stave = new Stave(x, staveY, staveWidth, STAVE_OPTIONS)
 
-    const stave = new Stave(x, staveY, staveWidth, { spacingBetweenLinesPx: 14 })
-
-    if (idx === 0) {
-      stave.addClef(clef)
-      // Key sig on first measure (skip 'C' to avoid empty key sig display for C major).
-      if (effKeySig.fifths !== 0) {
-        stave.addKeySignature(fifthsToVexKey(effKeySig.fifths))
+    // Decorations come from the shared spec so they match the headless probe that measured
+    // `noteStartOffsets` exactly. Preview marking and glyph geometry stay here — they need the
+    // measure id and the stave's absolute x.
+    const spec = decorSpecs[idx]
+    applyStaveDecor(stave, spec, kind => {
+      if (kind === 'keySig') {
         markStavePreview(stave, previewIds?.has(`keysig:${measure.id}`))
         // Clef is ~40px wide; key sig center is roughly halfway through the key sig area.
-        decorGeometry.push({ kind: 'keySig', measureIndex: 0, measureId: measure.id, x: x + 65, y: staveY + 24 })
-      }
-      stave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
-      markStavePreview(stave, previewIds?.has(`timesig:${measure.id}`))
-    } else {
-      // Show key sig change with courtesy naturals from previous key.
-      const keyChanged = prevKeySig && prevKeySig.fifths !== effKeySig.fifths
-      if (keyChanged) {
-        const newKey  = fifthsToVexKey(effKeySig.fifths)
-        const oldKey  = fifthsToVexKey(prevKeySig!.fifths)
-        stave.addKeySignature(newKey, oldKey)
-        markStavePreview(stave, previewIds?.has(`keysig:${measure.id}`))
-        decorGeometry.push({ kind: 'keySig', measureIndex: idx, measureId: measure.id, x: x + KEY_CHANGE_ALLOWANCE / 2, y: staveY + 24 })
-      }
-      // Show time sig change.
-      const tsChanged = prevTimeSig && (prevTimeSig.beats !== effTimeSig.beats || prevTimeSig.beatType !== effTimeSig.beatType)
-      if (tsChanged) {
-        stave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
+        decorGeometry.push({
+          kind: 'keySig',
+          measureIndex: idx,
+          measureId: measure.id,
+          x: idx === 0 ? x + 65 : x + KEY_CHANGE_ALLOWANCE / 2,
+          y: staveY + 24,
+        })
+      } else if (kind === 'timeSig') {
         markStavePreview(stave, previewIds?.has(`timesig:${measure.id}`))
-        const keyOffset = (keyChanged ? KEY_CHANGE_ALLOWANCE : 0)
-        decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: measure.id, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: staveY + 24 })
+        if (idx > 0) {
+          const keyOffset = spec.keySig ? KEY_CHANGE_ALLOWANCE : 0
+          decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: measure.id, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: staveY + 24 })
+        }
       }
-    }
+    })
+
+    // Cause A: every staff in the system shares one note-start, so the note area begins at the same
+    // x on all of them even when their key signatures differ in width (transposing instruments).
+    // Must come after all modifiers — `setNoteStartX` overrides what `format()` computed — and
+    // before `draw()`, which only re-formats when the stave has not been formatted yet.
+    stave.setNoteStartX(x + noteStartOffsets[idx])
 
     stave.setContext(ctx).draw()
     drawLedgerGuides(ctx, stave)
@@ -983,7 +1087,7 @@ export function renderStaff({
       tempoMarkGeometry.push({ x, y: staveY, tempo: tempoAtMeasure, measureNumber: measure.number })
     }
 
-    formatDrawCollect(built[idx], stave, ctx, idx, staveY, noteAreaWidths[idx], {
+    formatDrawCollect(built[idx], stave, ctx, idx, staveY, sys.usableWidths[idx], sys.columns[idx], {
       vexById, noteGeometry, glyphGeometry, intraChordConflicts,
     }, previewIds)
 
@@ -1052,7 +1156,8 @@ export interface RenderGrandStaffOptions {
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
   // Pre-computed stave widths for system-wide alignment across all parts.
-  forcedStaveWidths?: number[]
+  /** System-wide layout shared by every staff. Omit for isolated scratch renders. */
+  systemLayout?: SystemLayout
   // Event/tie ids the AI proposed this turn (staged): drawn violet as an optimistic preview.
   previewIds?: Set<string>
 }
@@ -1067,7 +1172,7 @@ export function renderGrandStaff({
   bassTies = [],
   initialTempo,
   tempoChanges = [],
-  forcedStaveWidths,
+  systemLayout,
   previewIds,
 }: RenderGrandStaffOptions): GrandStaffLayout {
   container.innerHTML = ''
@@ -1085,34 +1190,18 @@ export function renderGrandStaff({
   const bassBuilt   = bassMeasures.map((m, i) => buildMeasure(m, effTimeSigs[i] ?? timeSig, 'bass'))
 
   // Compute per-measure note-area widths — take max of treble and bass so columns align.
-  function computeRawWidths(built: BuiltMeasure[]): number[] {
-    return built.map(({ realNotes, voices }) => {
-      if (voices.length === 0) return MIN_NOTE_AREA
-      return rawWidthFromVoice(realNotes, voices).raw
-    })
-  }
+  // Treble and bass are two staves of ONE system: they share widths, one note-start and (once the
+  // column engine lands) one rhythmic grid. The piano's two staves are notationally linked, so both
+  // specs deliberately take the TREBLE's effective signatures — a bass measure-local sig override is
+  // ignored by design, not by oversight.
+  const sys = systemLayout ?? buildSystemLayout([
+    { measures: trebleMeasures, keySig, timeSig, clef: 'treble', isGrand: true },
+    { measures: bassMeasures, keySig, timeSig, clef: 'bass', isGrand: true },
+  ])
+  const staveWidths = sys.staveWidths.slice(0, count)
+  const noteStartOffsets = sys.noteStartOffsets
+  const trebleDecorSpecs = decorSpecsFor(effKeySigs, effTimeSigs, 'treble')
 
-  const trebleRaw = computeRawWidths(trebleBuilt)
-  const bassRaw   = computeRawWidths(bassBuilt)
-  const syncRaw   = Array.from({ length: count }, (_, i) => Math.max(trebleRaw[i] ?? MIN_NOTE_AREA, bassRaw[i] ?? MIN_NOTE_AREA))
-  const maxWidth  = Math.max(...syncRaw)
-  const noteAreaWidths = syncRaw.map(w => Math.round(w + BLEND_FACTOR * (maxWidth - w)))
-
-  const decorAllowance = Array.from({ length: count }, (_, i) => {
-    if (i === 0) return FIRST_MEASURE_ALLOWANCE + 20 + POST_DECOR_PAD // extra for brace
-    const prevKey = effKeySigs[i - 1]
-    const curKey  = effKeySigs[i]
-    const prevTs  = effTimeSigs[i - 1]
-    const curTs   = effTimeSigs[i]
-    const keyChanged = prevKey && prevKey.fifths !== curKey.fifths
-    const tsChanged  = prevTs && (prevTs.beats !== curTs.beats || prevTs.beatType !== curTs.beatType)
-    const hasDecor = keyChanged || tsChanged
-    return (keyChanged ? KEY_CHANGE_ALLOWANCE : 0) + (tsChanged ? TIME_CHANGE_ALLOWANCE : 0) + (hasDecor ? POST_DECOR_PAD : 0)
-  })
-
-  const staveWidths = forcedStaveWidths
-    ? forcedStaveWidths.slice(0, count)
-    : Array.from({ length: count }, (_, i) => noteAreaWidths[i] + NOTE_PAD + decorAllowance[i])
   const totalWidth  = LEFT_MARGIN + staveWidths.reduce((a, b) => a + b, 0) + RIGHT_MARGIN
   renderer.resize(totalWidth, GRAND_STAFF_HEIGHT)
 
@@ -1131,56 +1220,43 @@ export function renderGrandStaff({
   let x = LEFT_MARGIN
 
   for (let idx = 0; idx < count; idx++) {
-    const staveWidth  = staveWidths[idx]
-    const effTimeSig  = effTimeSigs[idx] ?? timeSig
-    const effKeySig   = effKeySigs[idx] ?? keySig
-    const prevKeySig  = idx > 0 ? effKeySigs[idx - 1] : null
-    const prevTimeSig = idx > 0 ? effTimeSigs[idx - 1] : null
+    const staveWidth = staveWidths[idx]
 
     // Treble stave
-    const trebleStave = new Stave(x, GRAND_TREBLE_Y, staveWidth, { spacingBetweenLinesPx: 14 })
+    const trebleStave = new Stave(x, GRAND_TREBLE_Y, staveWidth, STAVE_OPTIONS)
     // Bass stave
-    const bassStave   = new Stave(x, GRAND_BASS_Y, staveWidth, { spacingBetweenLinesPx: 14 })
+    const bassStave   = new Stave(x, GRAND_BASS_Y, staveWidth, STAVE_OPTIONS)
 
-    if (idx === 0) {
-      trebleStave.addClef('treble')
-      bassStave.addClef('bass')
-      if (effKeySig.fifths !== 0) {
-        const vexKey = fifthsToVexKey(effKeySig.fifths)
-        trebleStave.addKeySignature(vexKey)
-        bassStave.addKeySignature(vexKey)
-        markStavePreview(trebleStave, previewIds?.has(`keysig:${trebleMeasures[0]?.id}`))
-        markStavePreview(bassStave, previewIds?.has(`keysig:${bassMeasures[0]?.id}`))
-        const trebleMeasureId = trebleMeasures[0]?.id
-        if (trebleMeasureId) decorGeometry.push({ kind: 'keySig', measureIndex: 0, measureId: trebleMeasureId, x: x + 75, y: GRAND_TREBLE_Y + 24 })
+    // One spec drives both staves, and the same spec measured `noteStartOffsets` — so treble and
+    // bass are guaranteed to share a note-start rather than merely happening to.
+    const trebleId = trebleMeasures[idx]?.id
+    const bassId = bassMeasures[idx]?.id
+    const spec = trebleDecorSpecs[idx]
+    applyStaveDecor(trebleStave, { ...spec, clef: spec.clef ? 'treble' : undefined }, kind => {
+      if (kind === 'keySig') {
+        markStavePreview(trebleStave, previewIds?.has(`keysig:${trebleId}`))
+        if (trebleId) decorGeometry.push({
+          kind: 'keySig',
+          measureIndex: idx,
+          measureId: trebleId,
+          x: idx === 0 ? x + 75 : x + KEY_CHANGE_ALLOWANCE / 2,
+          y: GRAND_TREBLE_Y + 24,
+        })
+      } else if (kind === 'timeSig') {
+        markStavePreview(trebleStave, previewIds?.has(`timesig:${trebleId}`))
+        if (idx > 0 && trebleId) {
+          const keyOffset = spec.keySig ? KEY_CHANGE_ALLOWANCE : 0
+          decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: trebleId, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: GRAND_TREBLE_Y + 24 })
+        }
       }
-      trebleStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
-      bassStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
-      markStavePreview(trebleStave, previewIds?.has(`timesig:${trebleMeasures[0]?.id}`))
-      markStavePreview(bassStave, previewIds?.has(`timesig:${bassMeasures[0]?.id}`))
-    } else {
-      const keyChanged = prevKeySig && prevKeySig.fifths !== effKeySig.fifths
-      if (keyChanged) {
-        const newKey = fifthsToVexKey(effKeySig.fifths)
-        const oldKey = fifthsToVexKey(prevKeySig!.fifths)
-        trebleStave.addKeySignature(newKey, oldKey)
-        bassStave.addKeySignature(newKey, oldKey)
-        markStavePreview(trebleStave, previewIds?.has(`keysig:${trebleMeasures[idx]?.id}`))
-        markStavePreview(bassStave, previewIds?.has(`keysig:${bassMeasures[idx]?.id}`))
-        const trebleMeasureId = trebleMeasures[idx]?.id
-        if (trebleMeasureId) decorGeometry.push({ kind: 'keySig', measureIndex: idx, measureId: trebleMeasureId, x: x + KEY_CHANGE_ALLOWANCE / 2, y: GRAND_TREBLE_Y + 24 })
-      }
-      const tsChanged = prevTimeSig && (prevTimeSig.beats !== effTimeSig.beats || prevTimeSig.beatType !== effTimeSig.beatType)
-      if (tsChanged) {
-        trebleStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
-        bassStave.addTimeSignature(`${effTimeSig.beats}/${effTimeSig.beatType}`)
-        markStavePreview(trebleStave, previewIds?.has(`timesig:${trebleMeasures[idx]?.id}`))
-        markStavePreview(bassStave, previewIds?.has(`timesig:${bassMeasures[idx]?.id}`))
-        const trebleMeasureId = trebleMeasures[idx]?.id
-        const keyOffset = (keyChanged ? KEY_CHANGE_ALLOWANCE : 0)
-        if (trebleMeasureId) decorGeometry.push({ kind: 'timeSig', measureIndex: idx, measureId: trebleMeasureId, x: x + keyOffset + TIME_CHANGE_ALLOWANCE / 2, y: GRAND_TREBLE_Y + 24 })
-      }
-    }
+    })
+    applyStaveDecor(bassStave, { ...spec, clef: spec.clef ? 'bass' : undefined }, kind => {
+      if (kind === 'keySig') markStavePreview(bassStave, previewIds?.has(`keysig:${bassId}`))
+      else if (kind === 'timeSig') markStavePreview(bassStave, previewIds?.has(`timesig:${bassId}`))
+    })
+
+    trebleStave.setNoteStartX(x + noteStartOffsets[idx])
+    bassStave.setNoteStartX(x + noteStartOffsets[idx])
 
     trebleStave.setContext(ctx).draw()
     bassStave.setContext(ctx).draw()
@@ -1214,14 +1290,14 @@ export function renderGrandStaff({
 
     // Draw treble notes
     if (trebleBuilt[idx]) {
-      formatDrawCollect(trebleBuilt[idx], trebleStave, ctx, idx, GRAND_TREBLE_Y, noteAreaWidths[idx], {
+      formatDrawCollect(trebleBuilt[idx], trebleStave, ctx, idx, GRAND_TREBLE_Y, sys.usableWidths[idx], sys.columns[idx], {
         vexById: trebleVexById, noteGeometry: trebleNoteGeometry, glyphGeometry: trebleGlyphGeometry, intraChordConflicts: trebleIntraChordConflicts,
       }, previewIds)
     }
 
     // Draw bass notes
     if (bassBuilt[idx]) {
-      formatDrawCollect(bassBuilt[idx], bassStave, ctx, idx, GRAND_BASS_Y, noteAreaWidths[idx], {
+      formatDrawCollect(bassBuilt[idx], bassStave, ctx, idx, GRAND_BASS_Y, sys.usableWidths[idx], sys.columns[idx], {
         vexById: bassVexById, noteGeometry: bassNoteGeometry, glyphGeometry: bassGlyphGeometry, intraChordConflicts: bassIntraChordConflicts,
       }, previewIds)
     }

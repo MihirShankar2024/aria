@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react'
 import type { Score } from '../types/score'
 import type { PlaybackStatus } from '../types/audio'
 import type { ScrollSync } from './useScrollSync'
-import { buildPlaybackTimeline, xAtTime, xAtTimeSmooth, timeAtX, snapToOnset, type PlaybackTimelinePoint } from '../lib/playback/timeline'
+import { buildPlaybackTimeline, buildPagedPlaybackTimeline, xAtTime, xAtTimeSmooth, timeAtX, timeAtPageX, snapToOnset, systemIndexAtTime, type PlaybackTimelinePoint } from '../lib/playback/timeline'
 import { buildSoundingSchedule } from '../lib/playback/schedule'
 import type { SystemLayout } from '../lib/vexflow/renderer'
 
@@ -14,6 +14,8 @@ export interface PlaybackVisual {
   contentX: number
   startX: number
   pulse: number
+  /** Page mode: the page `contentX` is measured on. Undefined in scroll mode. */
+  systemIndex?: number
 }
 
 interface UsePlaybackScrollOptions {
@@ -21,6 +23,12 @@ interface UsePlaybackScrollOptions {
   score: Score
   /** The engraved system layout — the source of every x in the timeline. */
   system: SystemLayout
+  /**
+   * Page mode's layout: one justified system per page. When present it supersedes `system` as the
+   * timeline's source, and every x the hook returns becomes page-local (paired with a
+   * `systemIndex`). Undefined in scroll mode.
+   */
+  pages?: { start: number; layout: SystemLayout }[] | null
   status: PlaybackStatus
   /** The live cursor position (transport while playing, parked cursor otherwise). */
   getPositionSec: () => number
@@ -34,7 +42,7 @@ interface UsePlaybackScrollOptions {
  * serves the coordinate conversions the cursor needs to be dragged (`timeAtContentX`) and drawn
  * (`getPlaybackVisual`).
  */
-export function usePlaybackScroll({ scrollSync, score, system, status, getPositionSec, selectedEventIds }: UsePlaybackScrollOptions) {
+export function usePlaybackScroll({ scrollSync, score, system, pages, status, getPositionSec, selectedEventIds }: UsePlaybackScrollOptions) {
   const timelineRef = useRef<PlaybackTimelinePoint[]>([{ time: 0, x: 0 }])
   // Onsets the cursor may snap to — the full timeline, or just the selection's onsets.
   const seekPointsRef = useRef<PlaybackTimelinePoint[]>([{ time: 0, x: 0 }])
@@ -46,7 +54,7 @@ export function usePlaybackScroll({ scrollSync, score, system, status, getPositi
   // shared column table, which covers every part's and voice's onsets exactly. Since every staff
   // places a given beat at the same x, one timeline serves all of them.
   const rebuild = useCallback(() => {
-    const timeline = buildPlaybackTimeline(score, system)
+    const timeline = pages ? buildPagedPlaybackTimeline(score, pages) : buildPlaybackTimeline(score, system)
     timelineRef.current = timeline
     const { heads, totalSec } = buildSoundingSchedule(score, selectedEventIds?.size ? { includeNoteIds: selectedEventIds } : undefined)
     if (heads.length === 0) { seekPointsRef.current = timeline; domainEndRef.current = totalSec; return }
@@ -70,7 +78,7 @@ export function usePlaybackScroll({ scrollSync, score, system, status, getPositi
     for (const h of heads) { first = Math.min(first, h.startSec); last = Math.max(last, h.startSec) }
     const within = timeline.filter(p => p.time >= first - 1e-9 && p.time <= last + 1e-9)
     seekPointsRef.current = within.length ? within : [{ time: first, x: xAtTimeSmooth(timeline, first) }]
-  }, [score, system, selectedEventIds])
+  }, [score, system, pages, selectedEventIds])
 
   useEffect(() => { rebuild() }, [rebuild])
 
@@ -91,18 +99,35 @@ export function usePlaybackScroll({ scrollSync, score, system, status, getPositi
       if (p.time > t) break
       lastOnset = p.time
     }
+    const systemIndex = pages ? systemIndexAtTime(points, t) : undefined
+    // The trail starts at the top of the seek domain — the first selected note when a selection is
+    // active, so the elapsed wake measures the same span the transport plays. In page mode it can
+    // only be drawn on the page the playhead is currently on; once the music moves to a later page
+    // the wake restarts at that page's first onset rather than trailing off an earlier sheet.
+    const domainStart = seekPointsRef.current[0]
+    const startPoint = pages && domainStart?.systemIndex !== systemIndex
+      ? points.find(p => p.systemIndex === systemIndex)
+      : domainStart
     return {
       contentX: CARD_PAD + xAtTimeSmooth(points, t),
-      // The trail starts at the top of the seek domain — the first selected note when a selection
-      // is active, so the elapsed wake measures the same span the transport plays.
-      startX: CARD_PAD + (seekPointsRef.current[0]?.x ?? points[0]?.x ?? 0),
+      startX: CARD_PAD + (startPoint?.x ?? points[0]?.x ?? 0),
       pulse: Math.exp(-(t - lastOnset) / 0.12),
+      systemIndex,
     }
-  }, [getPositionSec, system])
+  }, [getPositionSec, system, pages])
 
-  /** Card-content x (the coordinate the comet renders at) → nearest onset's transport time. */
-  const timeAtContentX = useCallback((contentX: number): number => {
-    return snapToOnset(seekPointsRef.current, timeAtX(timelineRef.current, contentX - CARD_PAD))
+  /**
+   * Card-content x (the coordinate the comet renders at) → nearest onset's transport time.
+   *
+   * In page mode x alone is ambiguous — every page has its own x = 0 — so the caller passes the
+   * page the pointer is over and the search narrows to it.
+   */
+  const timeAtContentX = useCallback((contentX: number, systemIndex?: number): number => {
+    const x = contentX - CARD_PAD
+    const raw = systemIndex === undefined
+      ? timeAtX(timelineRef.current, x)
+      : timeAtPageX(timelineRef.current, systemIndex, x)
+    return snapToOnset(seekPointsRef.current, raw)
   }, [])
 
   /** Inverse of the above, for positioning at a known time. */

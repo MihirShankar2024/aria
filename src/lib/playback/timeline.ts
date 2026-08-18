@@ -12,6 +12,12 @@ const STAVE_NOTE_PADDING = 12
 export interface PlaybackTimelinePoint {
   time: number
   x: number
+  /**
+   * Which page this onset is engraved on (page mode only; absent in scroll mode, where one endless
+   * system means x alone locates the playhead). In page mode `x` is PAGE-LOCAL, so the pair
+   * `(systemIndex, x)` is the full address — the comet needs both to know which sheet to draw on.
+   */
+  systemIndex?: number
 }
 
 function getEffectiveTempo(score: Score, measureNumber: number): number {
@@ -46,11 +52,39 @@ export function xAtTimeSmooth(points: PlaybackTimelinePoint[], t: number): numbe
     if (points[i].time >= t) {
       const a = points[i - 1]
       const b = points[i]
+      // Straddling a page break: x is page-local, so gliding from a to b would sweep the playhead
+      // BACKWARDS across the old page. Hold it at the end of the line it is still on — but only
+      // until b actually sounds. At b's own onset the playhead belongs to b, at b's x; returning
+      // a.x there would strand it on the far right of the previous page.
+      if (a.systemIndex !== b.systemIndex) return t >= b.time ? b.x : a.x
       const span = b.time - a.time
       return span > 0 ? a.x + (b.x - a.x) * ((t - a.time) / span) : b.x
     }
   }
   return points[points.length - 1].x
+}
+
+/** Which page the playhead is on at `t` — the page of the last onset at or before it. */
+export function systemIndexAtTime(points: PlaybackTimelinePoint[], t: number): number | undefined {
+  if (points.length === 0) return undefined
+  let index = points[0].systemIndex
+  for (const p of points) {
+    if (p.time > t) break
+    index = p.systemIndex
+  }
+  return index
+}
+
+/**
+ * Page-mode scrubbing: an x on a KNOWN page back to transport time.
+ *
+ * Page-local x is not monotonic across the score (it resets on every page), so the plain `timeAtX`
+ * scan would be meaningless. Narrowing to one page restores monotonicity and lets the same
+ * interpolation do the work.
+ */
+export function timeAtPageX(points: PlaybackTimelinePoint[], systemIndex: number, x: number): number {
+  const onPage = points.filter(p => p.systemIndex === systemIndex)
+  return onPage.length ? timeAtX(onPage, x) : timeAtX(points, x)
 }
 
 /**
@@ -110,12 +144,51 @@ export function snapToOnset(points: PlaybackTimelinePoint[], t: number): number 
  * note-start are system-wide, so the column's dx pins it exactly.
  */
 export function buildPlaybackTimeline(score: Score, sys: SystemLayout): PlaybackTimelinePoint[] {
-  const measures = score.parts[0]?.measures ?? []
-  const points: PlaybackTimelinePoint[] = []
-  let absTime = 0
+  return appendSystemPoints([], score, sys, { measureOffset: 0, startTime: 0 }).points
+}
+
+/**
+ * The paged counterpart: one timeline spanning every page, with each onset tagged by the page it
+ * sits on and its x measured from that page's left edge.
+ *
+ * Time is continuous across the break — a page boundary is a visual event, not a musical one — so
+ * each system picks up where the previous one left off.
+ */
+export function buildPagedPlaybackTimeline(
+  score: Score,
+  pages: { start: number; layout: SystemLayout }[],
+): PlaybackTimelinePoint[] {
+  let points: PlaybackTimelinePoint[] = []
+  let startTime = 0
+  pages.forEach((page, systemIndex) => {
+    const built = appendSystemPoints(points, score, page.layout, {
+      measureOffset: page.start,
+      startTime,
+      systemIndex,
+    })
+    points = built.points
+    startTime = built.endTime
+  })
+  return points
+}
+
+/**
+ * Walk one system's column table into timeline points. `measureOffset` maps system-local measure
+ * indices back onto the score (for tempo lookup), and `startTime` is the transport time the system
+ * begins at — both are identities in the single-system scroll-mode case.
+ */
+function appendSystemPoints(
+  points: PlaybackTimelinePoint[],
+  score: Score,
+  sys: SystemLayout,
+  opts: { measureOffset: number; startTime: number; systemIndex?: number },
+): { points: PlaybackTimelinePoint[]; endTime: number } {
+  const allMeasures = score.parts[0]?.measures ?? []
+  const measures = opts.measureOffset ? allMeasures.slice(opts.measureOffset) : allMeasures
+  let absTime = opts.startTime
 
   for (let mIdx = 0; mIdx < sys.measureCount; mIdx++) {
-    const tempo = getEffectiveTempo(score, measures[mIdx]?.number ?? mIdx + 1)
+    const tempo = getEffectiveTempo(score, measures[mIdx]?.number ?? opts.measureOffset + mIdx + 1)
     const secPerBeat = 60 / tempo
     // Absolute x of this measure's note-start. `Stave.padding` is the constant VexFlow inserts
     // between the note-start and tick-context zero (node_modules/vexflow .../note.js).
@@ -125,12 +198,16 @@ export function buildPlaybackTimeline(score: Score, sys: SystemLayout): Playback
     if (!table || table.columns.length === 0) {
       // Nothing engraved here: sit where a note would be (past the clef/key/time sig) rather than
       // on the barline, so entering an empty bar doesn't lurch the cursor backwards.
-      points.push({ time: absTime, x: noteStartX })
+      points.push({ time: absTime, x: noteStartX, systemIndex: opts.systemIndex })
     } else {
       for (const col of table.columns) {
         // Anchor on the notehead's left edge — its attack point, and the line a stem is drawn on —
         // so the playhead rides the stem instead of bisecting the head.
-        points.push({ time: absTime + toFloat(col.onset) * secPerBeat, x: noteStartX + STAVE_NOTE_PADDING + col.dx })
+        points.push({
+          time: absTime + toFloat(col.onset) * secPerBeat,
+          x: noteStartX + STAVE_NOTE_PADDING + col.dx,
+          systemIndex: opts.systemIndex,
+        })
       }
     }
     // Always snap to the barline so parts and voices stay aligned regardless of fill. Capacity is
@@ -141,5 +218,5 @@ export function buildPlaybackTimeline(score: Score, sys: SystemLayout): Playback
     absTime += capacity * secPerBeat
   }
 
-  return points
+  return { points, endTime: absTime }
 }

@@ -20,7 +20,8 @@ import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
 import { PlaybackBar } from '../playback/PlaybackBar'
 import { PlaybackComet } from '../playback/PlaybackComet'
-import { buildSystemLayout, type StaffSpec } from '../../lib/vexflow/renderer'
+import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type StaffSpec, type SystemLayout } from '../../lib/vexflow/renderer'
+import { paginate } from '../../lib/vexflow/pagination'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
@@ -34,6 +35,10 @@ import { scoreReducer } from '../../state/scoreReducer'
 const EMPTY_TIES: Tie[] = []
 const EMPTY_ANNOTATIONS: Annotation[] = []
 const EMPTY_PREVIEW_IDS: Set<string> = new Set()
+
+// Horizontal room a page consumes inside the score pane: the page's own px-4 plus the staff
+// card's px-4 nested within it. Subtracted from the pane width to get the engravable width.
+const PAGE_INSET_X = 64
 
 /**
  * Ids that are NEW or CHANGED between the live score and a preview score built by folding the AI's
@@ -135,6 +140,11 @@ export function ScoreEditor() {
   // Notation display mode: when true, each part is shown in its written/transposed key
   // (concert pitch is still the stored source of truth). Session-only, defaults on.
   const [transposedView, setTransposedView] = useState(true)
+  // Layout mode: false (default) is the endless right-scrolling system; true wraps the score onto
+  // pages, each holding one full stack of instruments. Session-only.
+  const [pageView, setPageView] = useState(false)
+  // Usable page width, measured from the score pane. 0 until the first layout effect runs.
+  const [pageWidth, setPageWidth] = useState(0)
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set())
   // Cross-track rubber band. Owned here (in client coords) and tracked at the window level so a
   // single drag can span multiple track canvases and survive the pointer crossing between them.
@@ -214,7 +224,7 @@ export function ScoreEditor() {
   // wider signature than a concert-pitch flute. The measured note-start offset is only right if this
   // pass sees the same signature — hence `transposedView` in the deps, and each part taking its OWN
   // source score's globals rather than a single conflated one.
-  const systemLayout = useMemo(() => {
+  const staffSpecs = useMemo(() => {
     const specsFor = (src: Score): StaffSpec[] =>
       groupParts(src.parts).flatMap((group): StaffSpec[] =>
         group.type === 'grand'
@@ -236,16 +246,37 @@ export function ScoreEditor() {
               isGrand: false,
             }],
       )
-    return buildSystemLayout(
-      previewScore ? [...specsFor(score), ...specsFor(previewScore)] : specsFor(score),
-    )
+    return previewScore ? [...specsFor(score), ...specsFor(previewScore)] : specsFor(score)
   }, [score, previewScore, transposedView])
+
+  // Scroll mode's layout: the whole piece as one endless system.
+  const systemLayout = useMemo(() => buildSystemLayout(staffSpecs), [staffSpecs])
+
+  // Page mode's layout: the same specs broken into page-width systems, each justified to the page.
+  // Null in scroll mode, and while the page width is still unmeasured on the first paint.
+  const pages = useMemo(
+    () => (pageView && pageWidth > 0 ? paginate(staffSpecs, pageWidth) : null),
+    [pageView, pageWidth, staffSpecs],
+  )
 
   const {
     getPlaybackVisual, timeAtContentX, revealCursor, getHomeSec: getHomeSecImpl, getDomainEndSec,
-  } = usePlaybackScroll({ scrollSync, score: playbackScore, system: systemLayout, status, getPositionSec, selectedEventIds })
+  } = usePlaybackScroll({ scrollSync, score: playbackScore, system: systemLayout, pages, status, getPositionSec, selectedEventIds })
   useEffect(() => { getHomeSecRef.current = getHomeSecImpl }, [getHomeSecImpl])
   const mainRef = useRef<HTMLElement>(null)
+
+  // Page mode is fluid: the engraved width follows the score pane, so measures re-flow when the
+  // window resizes or the sidebar opens. The pane's CONTENT box is the starting point; the page's
+  // own padding and the staff card's padding sit inside it and must come off the top.
+  useEffect(() => {
+    const el = mainRef.current
+    if (!el || !pageView) return
+    const observer = new ResizeObserver(([entry]) => {
+      setPageWidth(Math.max(0, entry.contentRect.width - PAGE_INSET_X))
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [pageView])
 
   // The cursor must stay inside the seek domain: editing the score or changing the selection can
   // move (or shrink) it out from under a parked cursor.
@@ -939,6 +970,8 @@ export function ScoreEditor() {
           onAdvanceOnPlaceChange={setAdvanceOnPlace}
           transposedView={transposedView}
           onTransposedViewChange={setTransposedView}
+          pageView={pageView}
+          onPageViewChange={setPageView}
           selectedNoteCount={selectedNoteIds.size}
           onDeleteSelected={deleteSelectedNotes}
           onMakeTuplet={makeSelectedTuplet}
@@ -983,6 +1016,8 @@ export function ScoreEditor() {
                 previewIds: Set<string>
                 /** Diff clones mirror the layout: their label sits under the staff, not above it. */
                 headerBelow?: boolean
+                /** Page mode: draw only this system's measures, using this page's justified layout. */
+                system?: { index: number; range: MeasureRange; layout: SystemLayout }
               },
             ) => {
               const canvasOverrides = {
@@ -990,12 +1025,40 @@ export function ScoreEditor() {
                 cardClassName: opts.cardClassName,
                 initialTempo: opts.source.tempo,
                 tempoChanges: opts.source.tempoChanges,
+                ...(opts.system
+                  ? { systemLayout: opts.system.layout, pageMode: true, scrollSync: undefined }
+                  : {}),
               }
+              // Page mode hands each canvas a self-contained slice: its own measures, plus the
+              // signatures in force where the system starts. `sliceStaffSpec` resolves that carry
+              // (a key change three systems back still applies), which is why the canvases need no
+              // notion of pages at all — they see a small score that begins at index 0.
+              const slice = (part: Part) => {
+                if (!opts.system) {
+                  return { measures: part.measures, keySig: opts.source.globalKeySig, timeSig: opts.source.globalTimeSig }
+                }
+                const s = sliceStaffSpec(
+                  {
+                    measures: part.measures,
+                    keySig: opts.source.globalKeySig,
+                    timeSig: opts.source.globalTimeSig,
+                    clef: part.clef ?? 'treble',
+                  },
+                  opts.system.range,
+                )
+                return { measures: s.measures, keySig: s.keySig, timeSig: s.timeSig }
+              }
+              // Every page labels its own staves (a reader shouldn't have to scroll back to learn
+              // which line is which), but the measures control belongs to the score, not the page —
+              // so it shows once, on the first.
+              const firstPage = !opts.system || opts.system.index === 0
               const headerProps = {
                 badge: opts.badge,
                 below: opts.headerBelow,
-                canRemove: !reviewActive && groups.length > 1,
-                onAddMeasures: reviewActive ? undefined : () => setAddMeasuresOpen(true),
+                onPage: !!opts.system,
+                roomy: groups.length === 1,
+                canRemove: !reviewActive && groups.length > 1 && firstPage,
+                onAddMeasures: reviewActive || !firstPage ? undefined : () => setAddMeasuresOpen(true),
               }
               if (group.type === 'grand') {
                 const header = (
@@ -1005,6 +1068,9 @@ export function ScoreEditor() {
                     onRemove={() => setRemoveTarget({ partId: group.treble.id, name: 'Piano' })}
                   />
                 )
+                // Both staves of a grand staff are notationally linked, so one slice drives both.
+                const treble = slice(group.treble)
+                const bass = slice(group.bass)
                 return (
                   <div
                     key={group.treble.id + (opts.keySuffix ?? '')}
@@ -1012,12 +1078,12 @@ export function ScoreEditor() {
                   >
                     {!opts.headerBelow && header}
                     <GrandStaffCanvas
-                      treblePart={group.treble}
-                      bassPart={group.bass}
+                      treblePart={opts.system ? { ...group.treble, measures: treble.measures } : group.treble}
+                      bassPart={opts.system ? { ...group.bass, measures: bass.measures } : group.bass}
                       trebleAnnotations={group.treble.annotations ?? EMPTY_ANNOTATIONS}
                       bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
-                      timeSig={opts.source.globalTimeSig}
-                      keySig={opts.source.globalKeySig}
+                      timeSig={treble.timeSig}
+                      keySig={treble.keySig}
                       {...commonCanvasProps}
                       {...canvasOverrides}
                     />
@@ -1033,6 +1099,7 @@ export function ScoreEditor() {
                   onRemove={() => setRemoveTarget({ partId: part.id, name: part.name })}
                 />
               )
+              const { measures, keySig, timeSig } = slice(part)
               return (
                 <div
                   key={part.id + (opts.keySuffix ?? '')}
@@ -1042,9 +1109,9 @@ export function ScoreEditor() {
                   <StaffCanvas
                     partId={part.id}
                     instrument={part.instrument}
-                    measures={part.measures}
-                    timeSig={opts.source.globalTimeSig}
-                    keySig={opts.source.globalKeySig}
+                    measures={measures}
+                    timeSig={timeSig}
+                    keySig={keySig}
                     clef={part.clef}
                     ties={part.ties ?? EMPTY_TIES}
                     annotations={part.annotations ?? EMPTY_ANNOTATIONS}
@@ -1055,6 +1122,29 @@ export function ScoreEditor() {
                   {opts.headerBelow && header}
                 </div>
               )
+            }
+
+            // Page mode: one gray sheet per system, each holding the full instrument stack for the
+            // measures that fit across it. Review keeps its scrolling side-by-side layout, where
+            // comparing an original against its clone matters more than the page metaphor.
+            if (pages && !reviewPlan) {
+              return pages.map((sys, i) => (
+                <div
+                  key={`page-${i}`}
+                  data-score-page=""
+                  data-system-index={i}
+                  className="rounded-2xl bg-neutral-200 px-4 py-3 shadow-lg shadow-black/20"
+                >
+                  {groups.map(group =>
+                    renderGroup(group, {
+                      source: score,
+                      previewIds,
+                      keySuffix: `::sys${i}`,
+                      system: { index: i, range: sys, layout: sys.layout },
+                    }),
+                  )}
+                </div>
+              ))
             }
 
             if (!reviewPlan) {
@@ -1165,6 +1255,8 @@ function TrackHeader({
   onAddMeasures,
   badge,
   below = false,
+  onPage = false,
+  roomy = false,
 }: {
   name: string
   canRemove: boolean
@@ -1175,10 +1267,28 @@ function TrackHeader({
   badge?: TrackBadge
   /** Rendered under its staff instead of above it (AI diff clones). */
   below?: boolean
+  /** Sitting on a light page rather than the dark editor background — invert the palette. */
+  onPage?: boolean
+  /** Sole instrument: this row also carries the playback cursor, so it needs the height. */
+  roomy?: boolean
 }) {
+  // Same header, two backgrounds: the dark editor pane and page mode's light gray sheet.
+  const label = onPage ? 'text-neutral-500' : 'text-white/35'
+  const chip = onPage
+    ? 'border-neutral-400/60 text-neutral-500 hover:text-red-500 hover:border-red-400'
+    : 'border-white/20 text-white/40 hover:text-red-400 hover:border-red-400/60'
+  const action = onPage
+    ? 'border-neutral-400/50 bg-neutral-300/40 text-neutral-600 hover:border-neutral-500 hover:bg-neutral-300/70 hover:text-neutral-800'
+    : 'border-white/15 bg-white/5 text-white/55 hover:border-white/30 hover:bg-white/10 hover:text-white'
   return (
-    <div className={`flex items-center gap-2 group ${below ? 'mt-2' : 'mb-2'}`}>
-      <p className="text-[11px] text-white/35 font-medium tracking-widest uppercase">{name}</p>
+    <div
+      data-track-header=""
+      // A lone instrument has no gutter between staves, so the playback cursor rides this row
+      // instead (see PlaybackComet). Give it the height to hold an 18px orb without crowding
+      // the label; with more instruments the orb moves to a gutter and the row stays compact.
+      className={`flex items-center gap-2 group ${below ? 'mt-2' : 'mb-2'} ${roomy ? 'min-h-7' : ''}`}
+    >
+      <p className={`text-[11px] ${label} font-medium tracking-widest uppercase`}>{name}</p>
       {badge && (
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider ${BADGE_TONES[badge.tone]}`}>
           {badge.text}
@@ -1188,7 +1298,7 @@ function TrackHeader({
         <button
           onClick={onRemove}
           title="Remove instrument"
-          className="opacity-0 group-hover:opacity-100 flex items-center justify-center h-4 w-4 rounded-full border border-white/20 text-white/40 hover:text-red-400 hover:border-red-400/60 transition"
+          className={`opacity-0 group-hover:opacity-100 flex items-center justify-center h-4 w-4 rounded-full border transition ${chip}`}
         >
           <Minus className="h-2.5 w-2.5" />
         </button>
@@ -1198,7 +1308,7 @@ function TrackHeader({
       <button
         onClick={onAddMeasures}
         title="Add or remove measures"
-        className="flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-white/55 hover:border-white/30 hover:bg-white/10 hover:text-white transition"
+        className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider transition ${action}`}
       >
         <span className="flex items-center -space-x-0.5">
           <Plus className="h-3 w-3" />

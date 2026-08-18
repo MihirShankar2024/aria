@@ -509,3 +509,62 @@ FILLED quarter notehead's — not a layout offset. Half-against-half measures 11
 - Formatting voices in isolation still skips VexFlow's cross-voice accidental de-collision. That was
   already true for multi-voice measures; single-voice measures have no cross-voice accidentals, so
   moving them onto this path introduces no new collision class.
+
+---
+
+# Page view — wrapped, paginated score layout  ✅ DONE
+
+A second layout mode beside the endless right-scrolling system: measures wrap, and each gray
+rounded "page" holds one full stack of instruments. Toggle sits in the Auto-advance / Transposed-
+parts bubble (`BookOpen` icon); scroll mode stays the default.
+
+## What was built
+- [x] `renderer.ts` — `sliceStaffSpec(spec, range)` narrows a part to one system by resolving the
+      signatures IN FORCE at `range.start` and handing them over as the slice's globals. Equivalent
+      to the backwards `effectiveKeySigAt` scan, so a key change three systems back still applies,
+      and the slice's first bar automatically re-states clef + key + time.
+- [x] `renderer.ts` — `buildSystemLayout(staves, { targetWidth })` justifies a system: note areas
+      (the only elastic part) stretch or compress toward, never past, their collision floors.
+      Rounding runs on the running total so the closing barline lands exactly on the page edge.
+- [x] `pagination.ts` — `paginate(staves, pageWidth)`: estimate the break from unjustified widths,
+      then VERIFY each candidate with a real build (a system head costs extra — it restates the
+      signatures), then justify. Sparse final systems keep their natural width.
+- [x] `ScoreEditor` — `pageView` state + `ResizeObserver` on the score pane (fluid width); pages
+      render as `[data-score-page]` sheets, each mapping every group through `renderGroup`.
+- [x] `StaffCanvas` / `GrandStaffCanvas` — `pageMode` prop: transparent card, no horizontal scroll,
+      no `scrollSync`. They receive a self-contained slice, so their index math is untouched.
+- [x] `TrackHeader` — `onPage` palette (dark text on the light sheet); measures control shows once.
+- [x] Playback — `buildPagedPlaybackTimeline` tags each onset with its page and a page-local x;
+      `xAtTimeSmooth` holds at end-of-line across a break instead of sweeping backwards;
+      `timeAtPageX` scrubs within one page; the comet resolves its page, spans only that page's
+      staves, and scrolls the next sheet into view when the music crosses.
+
+## Verified
+`npm run build` clean, 156/156 tests pass (17 new in `pagination.test.ts`). Driven headlessly:
+pages tile the score, reflow on resize (1500px → 2 pages, 900px → 4) with no horizontal overflow,
+edits on page 2 land on page 2, scrubbing seeks, and the comet crosses pages at the right moment.
+
+## Known limits
+- A tie/slur spanning a system break is not drawn (`drawTies` skips endpoints outside the slice).
+- Review (AI diff) mode keeps the scrolling side-by-side layout — comparing clones matters more
+  there than the page metaphor.
+
+## Follow-up: solo-instrument cursor lane
+With one instrument there is no gutter between staves for the playback cursor to ride, so it fell
+back to floating *below* the staff — adrift in scroll mode, and landing on the next page's header
+in page mode. The lane now sits on the instrument-name row above the staff: reserved chrome, so it
+steals no note-entry clicks, and it stays inside the track's own block. `TrackHeader` gains
+`data-track-header` (how the comet finds it, walking up past the canvas's wrapper div) and a
+`roomy` variant that gives the row height for an 18px orb when it is the sole instrument. With two
+or more instruments nothing changes — the orb goes back to the gutter.
+
+## Follow-up: cross-page seeking + the page-break landing bug
+- Lane hit strips now exist on EVERY page, not just the one the playhead is on: the lane geometry
+  moved out of the render loop into `geometryOf(scope)` so inactive pages can be measured too.
+  The orb, its wake and the tracking lines still draw only on the active page (`LaneBox.active`),
+  so the cursor stays locked to its own page while remaining reachable from any other.
+- Fixed: locking onto the FIRST note of any page but the first stranded the cursor on the previous
+  page's far right. `xAtTimeSmooth`'s page-break hold (which stops the playhead sweeping backwards
+  across a break) was still returning the OLD page's x at the exact moment the new page's first
+  note sounds. Now `t >= b.time` hands over to the new page. Covered by regression tests in
+  `timeline.test.ts` — verified to fail (500 vs 100) without the fix.

@@ -318,6 +318,67 @@ export interface StaffSpec {
   isGrand?: boolean
 }
 
+/** A half-open measure-index range: `[start, end)`. */
+export interface MeasureRange {
+  start: number
+  end: number
+}
+
+/**
+ * Narrow a spec to one SYSTEM of a wrapped page layout.
+ *
+ * The subtlety is signature history: `effectiveKeySigAt` scans backwards for the nearest explicit
+ * signature and falls back to the spec's global, so a naive `measures.slice(9)` would forget a key
+ * change back at m5. Resolving the signatures IN FORCE at `range.start` and handing them over as the
+ * slice's globals is exactly equivalent — and it means every downstream pass (layout, draw, the
+ * canvas's own index math) sees a plain, self-contained array starting at index 0.
+ *
+ * A bonus falls out of the same move: with no index -1 to compare against, `decorSpecsFor` treats
+ * the slice's first bar as a fresh start and re-states clef + key + time on it, which is precisely
+ * what a new system must do.
+ */
+export function sliceStaffSpec(spec: StaffSpec, range: MeasureRange): StaffSpec {
+  return {
+    ...spec,
+    measures: spec.measures.slice(range.start, range.end),
+    keySig: effectiveKeySigAt(spec.measures, Math.max(0, range.start), spec.keySig),
+    timeSig: effectiveTimeSigAt(spec.measures, Math.max(0, range.start), spec.timeSig),
+  }
+}
+
+export interface BuildSystemLayoutOptions {
+  /**
+   * Justify to exactly this total width (page mode). Note areas are stretched — or compressed down
+   * to, but never past, their collision floors — so the system's last barline lands on the page's
+   * right edge. Omit for scroll mode, where width follows the music.
+   */
+  targetWidth?: number
+}
+
+/**
+ * Resize `natural` so it sums to `budget`, never dropping any entry below `mins[i]`.
+ *
+ * Growing spreads the surplus proportionally (a roomy bar earns more of the slack than a cramped
+ * one, which is what keeps justification from looking mechanical). Shrinking spreads the deficit
+ * proportionally to each bar's SLACK — the room it has above its own collision floor — so tight
+ * bars give up nothing and are never crushed. If the deficit exceeds the total slack the system
+ * simply cannot fit, and every bar sits at its floor.
+ */
+function fitWidths(natural: number[], mins: number[], budget: number): number[] {
+  const total = natural.reduce((a, b) => a + b, 0)
+  if (natural.length === 0 || total <= 0) return natural
+  const delta = budget - total
+  if (Math.abs(delta) < 0.5) return natural
+
+  if (delta > 0) return natural.map(w => w + (delta * w) / total)
+
+  const slack = natural.map((w, i) => Math.max(0, w - mins[i]))
+  const totalSlack = slack.reduce((a, b) => a + b, 0)
+  if (totalSlack <= 0) return natural.map((w, i) => Math.max(w, mins[i]))
+  const deficit = Math.min(-delta, totalSlack)
+  return natural.map((w, i) => w - (deficit * slack[i]) / totalSlack)
+}
+
 export interface SystemLayout {
   measureCount: number
   /** Shared outer stave width per measure index, so barlines align across every staff. */
@@ -342,7 +403,7 @@ const PROBE_WIDTH = 500
  *
  * Each column is still sized to its busiest content — only now "busiest" is taken across all staves.
  */
-export function buildSystemLayout(staves: StaffSpec[]): SystemLayout {
+export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOptions = {}): SystemLayout {
   const measureCount = staves.reduce((mx, st) => Math.max(mx, st.measures.length), 0)
   if (measureCount === 0) {
     return { measureCount: 0, staveWidths: [], noteStartOffsets: [], usableWidths: [], measureX: [], columns: [], totalWidth: LEFT_MARGIN + RIGHT_MARGIN }
@@ -378,7 +439,7 @@ export function buildSystemLayout(staves: StaffSpec[]): SystemLayout {
 
   const raws = mins.map(m => (m > 0 ? preferredWidth(m) : MIN_NOTE_AREA))
   const maxWidth = Math.max(...raws)
-  const noteAreaWidths = raws.map((w, i) =>
+  let noteAreaWidths = raws.map((w, i) =>
     Math.max(Math.round(w + BLEND_FACTOR * (maxWidth - w)), Math.ceil(mins[i])),
   )
 
@@ -396,11 +457,31 @@ export function buildSystemLayout(staves: StaffSpec[]): SystemLayout {
   // The decoration allowance is a generous upper bound; the measured offset is the truth. Taking the
   // max of both keeps existing widths while guaranteeing the note area never shrinks when a real
   // seven-accidental signature outgrows the FIRST_MEASURE_ALLOWANCE guess.
-  const staveWidths = noteAreaWidths.map((w, i) => {
+  const overheads = noteAreaWidths.map((_, i) => {
     let allowance = 0
     for (const ps of perStaff) allowance = Math.max(allowance, decorForMeasure(ps.effKs, ps.effTs, i, ps.isGrand))
-    return w + NOTE_PAD + Math.max(allowance, noteStartOffsets[i] + POST_DECOR_PAD)
+    return NOTE_PAD + Math.max(allowance, noteStartOffsets[i] + POST_DECOR_PAD)
   })
+
+  // Page mode: the system must end on the page's right edge, so the note areas — the only elastic
+  // part; signatures and padding are fixed cost — absorb the difference.
+  if (opts.targetWidth !== undefined) {
+    const fixed = LEFT_MARGIN + RIGHT_MARGIN + overheads.reduce((a, b) => a + b, 0)
+    const fitted = fitWidths(noteAreaWidths, mins.map(Math.ceil), opts.targetWidth - fixed)
+    // Round on the RUNNING TOTAL, not per measure: rounding each width independently would let
+    // half-pixel errors accumulate and leave the closing barline visibly off the page edge. Each
+    // width still lands within a pixel of its fitted value, well inside the collision slack.
+    let exact = 0
+    let rounded = 0
+    noteAreaWidths = fitted.map(w => {
+      exact += w
+      const next = Math.round(exact) - rounded
+      rounded += next
+      return next
+    })
+  }
+
+  const staveWidths = noteAreaWidths.map((w, i) => w + overheads[i])
 
   // Measure the note area the same way the draw pass will, rather than assuming the end inset.
   // Because stave width AND note-start are both shared, this is identical on every staff — which is
@@ -1080,8 +1161,10 @@ export function renderStaff({
 
     // Tempo marking above the stave.
     const tempoAtMeasure = getTempoAtMeasure(measure.number, initialTempo, tempoChanges)
+    // The opening tempo belongs to the score's first bar, not to every system's first bar — and
+    // under pagination `idx` is system-local, so `measure.number` is the only reliable test.
     const showTempo =
-      (idx === 0 && initialTempo !== undefined) ||
+      (measure.number === 1 && initialTempo !== undefined) ||
       tempoChanges.some(tc => tc.measureNumber === measure.number)
     if (showTempo && tempoAtMeasure !== undefined) {
       tempoMarkGeometry.push({ x, y: staveY, tempo: tempoAtMeasure, measureNumber: measure.number })
@@ -1277,8 +1360,10 @@ export function renderGrandStaff({
     // Tempo marking
     const trebleMeasure = trebleMeasures[idx]
     if (trebleMeasure) {
+      // Keyed off the measure NUMBER, not the index: under pagination `idx` is system-local, and
+      // the opening tempo belongs to the score's first bar, not to every page's first bar.
       const showTempo =
-        (idx === 0 && initialTempo !== undefined) ||
+        (trebleMeasure.number === 1 && initialTempo !== undefined) ||
         tempoChanges.some(tc => tc.measureNumber === trebleMeasure.number)
       if (showTempo) {
         const tempo = getTempoAtMeasure(trebleMeasure.number, initialTempo, tempoChanges)

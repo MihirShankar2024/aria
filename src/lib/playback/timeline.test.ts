@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { Score, Part, Measure, Note, Pitch, Duration, VoiceNumber } from '../../types/score'
-import { buildPlaybackTimeline, xAtTimeSmooth, timeAtX, snapToOnset } from './timeline'
+import { buildPlaybackTimeline, xAtTimeSmooth, timeAtX, timeAtPageX, snapToOnset, systemIndexAtTime, type PlaybackTimelinePoint } from './timeline'
 import type { SystemLayout } from '../vexflow/renderer'
 import { r } from '../rational'
 
@@ -119,5 +119,53 @@ describe('snapToOnset', () => {
 
   it('returns 0 for an empty timeline', () => {
     expect(snapToOnset([], 5)).toBe(0)
+  })
+})
+
+describe('page-mode timelines', () => {
+  // Two pages. x is PAGE-LOCAL, so both start near zero and the sequence is not monotonic in x.
+  const paged: PlaybackTimelinePoint[] = [
+    { time: 0, x: 100, systemIndex: 0 },
+    { time: 1, x: 300, systemIndex: 0 },
+    { time: 2, x: 500, systemIndex: 0 },
+    { time: 3, x: 100, systemIndex: 1 },
+    { time: 4, x: 300, systemIndex: 1 },
+  ]
+
+  it('lands on the new page at its first onset, not the old page\'s right edge', () => {
+    // The regression: the page-break hold used to persist THROUGH b's onset, stranding a cursor
+    // locked to the first note of page 2 on the far right of page 1.
+    expect(xAtTimeSmooth(paged, 3)).toBe(100)
+    expect(systemIndexAtTime(paged, 3)).toBe(1)
+  })
+
+  it('holds at the end of the old page while the break is still elapsing', () => {
+    expect(xAtTimeSmooth(paged, 2.4)).toBe(500)
+    expect(xAtTimeSmooth(paged, 2.99)).toBe(500)
+    expect(systemIndexAtTime(paged, 2.5)).toBe(0)
+  })
+
+  it('never sweeps backwards across a break', () => {
+    for (let t = 2; t <= 2.99; t += 0.1) expect(xAtTimeSmooth(paged, t)).toBe(500)
+  })
+
+  it('still interpolates smoothly WITHIN a page', () => {
+    expect(xAtTimeSmooth(paged, 0.5)).toBeCloseTo(200)
+    expect(xAtTimeSmooth(paged, 3.5)).toBeCloseTo(200)
+  })
+
+  it('scrubs against the page under the pointer, not the whole score', () => {
+    // x=300 exists on both pages; only the page tells them apart.
+    expect(timeAtPageX(paged, 0, 300)).toBeCloseTo(1)
+    expect(timeAtPageX(paged, 1, 300)).toBeCloseTo(4)
+  })
+
+  it('clamps to a page\'s own ends', () => {
+    expect(timeAtPageX(paged, 1, 0)).toBeCloseTo(3)     // left of page 2's first note
+    expect(timeAtPageX(paged, 1, 9999)).toBeCloseTo(4)  // past its last
+  })
+
+  it('reports no page for a scroll-mode timeline', () => {
+    expect(systemIndexAtTime([{ time: 0, x: 10 }], 0)).toBeUndefined()
   })
 })

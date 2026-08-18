@@ -3,7 +3,7 @@ import type { RefObject } from 'react'
 import type { PlaybackStatus } from '../../types/audio'
 import type { ScrollSync } from '../../hooks/useScrollSync'
 import type { PlaybackVisual } from '../../hooks/usePlaybackScroll'
-import { GRAND_TREBLE_Y, GRAND_BASS_Y, STAFF_HEIGHT } from '../../lib/vexflow/renderer'
+import { GRAND_TREBLE_Y, GRAND_BASS_Y } from '../../lib/vexflow/renderer'
 import { STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
 
 // A staff card's top padding (py-8). The vexflow SVG starts this far below the card top.
@@ -32,14 +32,20 @@ const CLICK_SLOP = 3
 // How bright the cursor sits when parked, when the pointer is over a lane, and while playing.
 const IDLE_INTENSITY = 0.45
 const HOVER_INTENSITY = 0.8
+// A lane the playhead is NOT on is otherwise an invisible strip. It gets a dull rail so the channel
+// reads as somewhere the cursor can be dropped, brightening under the pointer, plus a ghost orb
+// tracking where a click would land it.
+const GHOST_INTENSITY = 0.16
+const GHOST_HOVER_INTENSITY = 0.4
 
 interface Props {
   status: PlaybackStatus
   getPlaybackVisual: () => PlaybackVisual | null
   scrollSync: ScrollSync
   mainRef: RefObject<HTMLElement | null>
-  /** Card-content x → the snapped transport time the cursor would land on. */
-  timeAtContentX: (contentX: number) => number
+  /** Card-content x → the snapped transport time the cursor would land on. In page mode x is
+   *  page-local, so the page being pointed at comes along to disambiguate it. */
+  timeAtContentX: (contentX: number, systemIndex?: number) => number
   /** Drag lifecycle: silence audio, preview a position, then commit it. */
   onScrubStart: () => void
   onScrubMove: (sec: number) => void
@@ -77,10 +83,36 @@ function createLane() {
   grab.style.cssText =
     'position:absolute;left:-14px;top:-14px;width:28px;height:28px;border-radius:9999px;pointer-events:auto;cursor:grab;'
 
+  // The dull "you could drop the cursor here" affordance: a hairline rail down the channel, and a
+  // faded orb that rides the pointer along it. Both are decoration — the strip above owns the hits.
+  const ghost = document.createElement('div')
+  ghost.style.cssText =
+    'position:absolute;height:2px;border-radius:9999px;will-change:left,top,width;' +
+    `background:linear-gradient(to right, rgba(${GOLD},0) 0%, rgba(${GOLD},0.55) 10%, rgba(${GOLD},0.55) 90%, rgba(${GOLD},0) 100%);`
+
+  const ghostOrb = document.createElement('div')
+  ghostOrb.style.cssText =
+    'position:absolute;width:14px;height:14px;border-radius:9999px;will-change:left,top;' +
+    `background:radial-gradient(circle, #fffef5 0%, rgba(${GOLD_BRIGHT},1) 32%, rgba(${GOLD},1) 66%, rgba(${GOLD},0) 72%);`
+
   wrap.appendChild(tail)
   wrap.appendChild(orb)
   wrap.appendChild(grab)
-  return { hit, trail, wrap, orb, tail, grab }
+  return { hit, trail, wrap, orb, tail, grab, ghost, ghostOrb }
+}
+
+/**
+ * One lane's screen geometry. `left`/`width` bound its clickable strip — normally the active page
+ * (or the scroll container), but a lane on an inactive page is bounded by that page instead.
+ * `active` lanes draw the orb and its wake; inactive ones are hit strips only.
+ */
+interface LaneBox {
+  y: number
+  hitTop: number
+  hitBottom: number
+  left: number
+  width: number
+  active?: boolean
 }
 
 // A thin vertical playhead line that sits inside one staff (top line → bottom line).
@@ -121,82 +153,58 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
     const lines: HTMLDivElement[] = []
     let raf = 0
     let hovering = false
+    // Where the pointer is, and which lane strip it is over — together they place the ghost orb.
+    let pointer: { x: number; y: number } | null = null
+    let hoverHit: HTMLElement | null = null
     // Non-null while the pointer is down on a lane or the orb.
     let drag: { startX: number; moved: boolean } | null = null
+    // Page mode: the sheet the playhead was on last frame, so a page CHANGE can be detected.
+    let lastSystemIndex: number | undefined
 
-    // Screen x → card-content x: the inverse of the `screenX` math in the render loop below.
-    const contentXAt = (clientX: number): number | null => {
-      const primary = scrollSync.getPrimaryScroll()
-      if (!primary) return null
-      return clientX - primary.getBoundingClientRect().left + primary.scrollLeft
-    }
-
-    const timeAtClientX = (clientX: number): number | null => {
-      const cx = contentXAt(clientX)
-      return cx === null ? null : cbRef.current.timeAtContentX(cx)
-    }
-
-    const onDown = (e: MouseEvent) => {
-      if (e.button !== 0) return
-      e.preventDefault()   // don't start a text selection while dragging
-      drag = { startX: e.clientX, moved: false }
-      cbRef.current.onScrubStart()
-      for (const l of lanes) l.grab.style.cursor = 'grabbing'
-    }
-
-    const onWindowMove = (e: MouseEvent) => {
-      if (!drag) return
-      if (Math.abs(e.clientX - drag.startX) >= CLICK_SLOP) drag.moved = true
-      if (!drag.moved) return
-      const t = timeAtClientX(e.clientX)
-      if (t !== null) cbRef.current.onScrubMove(t)
-    }
-
-    const onWindowUp = (e: MouseEvent) => {
-      if (!drag) return
-      drag = null
-      for (const l of lanes) l.grab.style.cursor = 'grab'
-      // A click that never moved still seeks — to wherever it landed.
-      const t = timeAtClientX(e.clientX)
-      if (t !== null) cbRef.current.onScrubEnd(t)
-    }
-
-    const onEnter = () => { hovering = true }
-    const onLeave = () => { hovering = false }
-
-    const armLane = (l: ReturnType<typeof createLane>) => {
-      for (const el of [l.hit, l.grab]) {
-        el.addEventListener('mousedown', onDown)
-        el.addEventListener('mouseenter', onEnter)
-        el.addEventListener('mouseleave', onLeave)
-      }
-    }
-
-    window.addEventListener('mousemove', onWindowMove)
-    window.addEventListener('mouseup', onWindowUp)
-
-    const tick = () => {
-      raf = requestAnimationFrame(tick)
-      const v = getPlaybackVisual()
-      const primary = scrollSync.getPrimaryScroll()
+    /**
+     * The element card-content x is measured from, and the page it belongs to.
+     *
+     * Scroll mode: the primary scroll container, offset by how far it has scrolled. Page mode: the
+     * first staff card of a page — the same kind of element, so the x math below is identical, and
+     * nothing scrolls horizontally so there is no offset to subtract. `clientY` picks the page when
+     * the pointer is what's driving (a scrub); the playhead's own page drives the render loop.
+     */
+    const originFor = (systemIndex?: number, clientY?: number): { left: number; scrollLeft: number; page: HTMLElement | null } | null => {
       const main = mainRef.current
-      if (!v || !primary || !main) { root.style.opacity = '0'; return }
+      const pages = main ? [...main.querySelectorAll<HTMLElement>('[data-score-page]')] : []
+      if (pages.length === 0) {
+        const primary = scrollSync.getPrimaryScroll()
+        if (!primary) return null
+        return { left: primary.getBoundingClientRect().left, scrollLeft: primary.scrollLeft, page: null }
+      }
+      const page = systemIndex !== undefined
+        ? pages.find(p => Number(p.dataset.systemIndex) === systemIndex) ?? null
+        : clientY !== undefined
+          ? pages.find(p => {
+              const r = p.getBoundingClientRect()
+              return clientY >= r.top && clientY <= r.bottom
+            }) ?? null
+          : null
+      if (!page) return null
+      const card = page.querySelector<HTMLElement>('[data-staff-card]')
+      if (!card) return null
+      return { left: card.getBoundingClientRect().left, scrollLeft: 0, page }
+    }
 
-      const pRect = primary.getBoundingClientRect()
-      const mRect = main.getBoundingClientRect()
-      const screenX = pRect.left + v.contentX - primary.scrollLeft
-      // Where the elapsed trail begins on screen, clamped into the card so the band never
-      // spills left of the staff even after the music has scrolled far past the start.
-      const startScreenX = Math.max(pRect.left, pRect.left + v.startX - primary.scrollLeft)
-      if (screenX < pRect.left - 4 || screenX > pRect.right + 4) { root.style.opacity = '0'; return }
-
+    /**
+     * The lane and tracking-line geometry for one scope: a page in page mode, the whole score pane
+     * in scroll mode. Pulled out of the render loop so INACTIVE pages can be measured too — their
+     * strips stay clickable even though the comet itself is drawn only on the active page.
+     */
+    const geometryOf = (scope: HTMLElement) => {
       // The comet rides the channels: inside each grand staff, plus the gutter between every
       // pair of vertically-stacked cards. The tracking lines sit inside each staff's lines.
-      const cards = [...main.querySelectorAll<HTMLElement>('[data-staff-card]')]
+      const cards = [...scope.querySelectorAll<HTMLElement>('[data-staff-card]')]
       // `rect` is the staff card itself (the tracking lines are measured from its top); `box` is
       // the body the comet rides between. An AI-diff clone carries its label *under* its card, so
       // it marks card+label as one block and the lane clears the label instead of crossing it.
       const rects = cards.map(c => ({
+        el: c,
         rect: c.getBoundingClientRect(),
         box: (c.closest('[data-diff-block]') ?? c).getBoundingClientRect(),
         kind: c.dataset.staffCard,
@@ -223,23 +231,133 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
         const half = Math.max(MIN_HIT_HEIGHT, bottom - top - 2 * HIT_INSET) / 2
         laneGeom.push({ y, hitTop: y - half, hitBottom: y + half })
       }
-      // Single solo staff with no neighbour and no inner channel: the orb rides beneath the
-      // card, so its lane owns everything from just under the staff's guide lines (any higher
-      // and it would eat note-entry clicks) down to the bottom of the scroller — all of it is
-      // empty. Note the orb sits *below* the card's own box, so the card edge is no bound here.
+      // Single solo staff: there is no gutter between cards to ride, so the lane goes ABOVE the
+      // staff, on the instrument-name row. Below the staff it would be adrift in empty space —
+      // and in page mode it would land on the next page's header entirely.
+      //
+      // The name row is the natural home: it is already reserved chrome (nothing is drawn there,
+      // so the lane steals no note-entry clicks), it sits right beside the label the orb relates
+      // to, and it stays inside the card's own block instead of floating past its edge.
       if (laneGeom.length === 0 && rects.length > 0) {
-        const svgTop = rects[0].rect.top + CARD_PY
-        const y = svgTop + SINGLE_TOP + STAFF_HEIGHT
-        const hitTop = svgTop + SINGLE_TOP + STAFF_SPAN + GUIDE_EXT + HIT_INSET
+        const { el, rect } = rects[0]
+        const svgTop = rect.top + CARD_PY
+        // The header lives outside the card, just above it — but not as a direct sibling (the
+        // canvas wraps its card in its own positioning div), so walk up until an ancestor owns
+        // one. Falls back to the card's top padding when it is missing, or sits below (an AI-diff
+        // clone labels itself underneath).
+        let header: HTMLElement | null = null
+        for (let node = el.parentElement, hops = 0; node && !header && hops < 4; node = node.parentElement, hops++) {
+          header = node.querySelector<HTMLElement>('[data-track-header]')
+        }
+        const hRect = header?.getBoundingClientRect()
+        const y = hRect && hRect.bottom <= rect.top + 1
+          ? hRect.top + hRect.height / 2
+          : rect.top + CARD_PY / 2
+        // The strip runs from the top of the block down to just above the staff's guide lines —
+        // any lower and it would start eating clicks meant for note entry.
+        const hitBottom = svgTop + SINGLE_TOP - GUIDE_EXT - HIT_INSET
         laneGeom.push({
           y,
-          hitTop: Math.min(hitTop, y - MIN_HIT_HEIGHT / 2),
-          hitBottom: Math.max(mRect.bottom, y + MIN_HIT_HEIGHT / 2),
+          hitTop: Math.min((hRect?.top ?? rect.top) - HIT_INSET, y - MIN_HIT_HEIGHT / 2),
+          hitBottom: Math.max(hitBottom, y + MIN_HIT_HEIGHT / 2),
         })
+      }
+      return { laneGeom, lineSpans }
+    }
+
+    const timeAtClientX = (clientX: number, clientY: number): number | null => {
+      const origin = originFor(undefined, clientY)
+      if (!origin) return null
+      const cx = clientX - origin.left + origin.scrollLeft
+      const systemIndex = origin.page ? Number(origin.page.dataset.systemIndex) : undefined
+      return cbRef.current.timeAtContentX(cx, systemIndex)
+    }
+
+    const onDown = (e: MouseEvent) => {
+      if (e.button !== 0) return
+      e.preventDefault()   // don't start a text selection while dragging
+      drag = { startX: e.clientX, moved: false }
+      cbRef.current.onScrubStart()
+      for (const l of lanes) l.grab.style.cursor = 'grabbing'
+    }
+
+    const onWindowMove = (e: MouseEvent) => {
+      pointer = { x: e.clientX, y: e.clientY }
+      if (!drag) return
+      if (Math.abs(e.clientX - drag.startX) >= CLICK_SLOP) drag.moved = true
+      if (!drag.moved) return
+      const t = timeAtClientX(e.clientX, e.clientY)
+      if (t !== null) cbRef.current.onScrubMove(t)
+    }
+
+    const onWindowUp = (e: MouseEvent) => {
+      if (!drag) return
+      drag = null
+      for (const l of lanes) l.grab.style.cursor = 'grab'
+      // A click that never moved still seeks — to wherever it landed.
+      const t = timeAtClientX(e.clientX, e.clientY)
+      if (t !== null) cbRef.current.onScrubEnd(t)
+    }
+
+    const armLane = (l: ReturnType<typeof createLane>) => {
+      for (const el of [l.hit, l.grab]) {
+        el.addEventListener('mousedown', onDown)
+        el.addEventListener('mouseenter', () => { hovering = true; hoverHit = l.hit })
+        el.addEventListener('mouseleave', () => { hovering = false; if (hoverHit === l.hit) hoverHit = null })
+      }
+    }
+
+    window.addEventListener('mousemove', onWindowMove)
+    window.addEventListener('mouseup', onWindowUp)
+
+    const tick = () => {
+      raf = requestAnimationFrame(tick)
+      const v = getPlaybackVisual()
+      const main = mainRef.current
+      const origin = main ? originFor(v?.systemIndex) : null
+      if (!v || !main || !origin) { root.style.opacity = '0'; return }
+
+      // In page mode the comet lives entirely within the page the playhead is on: that page bounds
+      // it horizontally and supplies the staves it spans. In scroll mode the primary scroll
+      // container plays both roles, exactly as before.
+      const bounds = origin.page ?? scrollSync.getPrimaryScroll()
+      if (!bounds) { root.style.opacity = '0'; return }
+
+      // Page mode's answer to scroll mode's horizontal auto-scroll: when the music crosses onto a
+      // new sheet, bring that sheet into view. Only while playing — a parked cursor must never yank
+      // the view around under someone who is scrolling to read.
+      if (origin.page && v.systemIndex !== lastSystemIndex) {
+        if (statusRef.current === 'playing' && lastSystemIndex !== undefined) {
+          origin.page.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        }
+        lastSystemIndex = v.systemIndex
+      }
+      const pRect = bounds.getBoundingClientRect()
+      const mRect = main.getBoundingClientRect()
+      const screenX = origin.left + v.contentX - origin.scrollLeft
+      // Where the elapsed trail begins on screen, clamped into the card so the band never
+      // spills left of the staff even after the music has scrolled far past the start.
+      const startScreenX = Math.max(pRect.left, origin.left + v.startX - origin.scrollLeft)
+      if (screenX < pRect.left - 4 || screenX > pRect.right + 4) { root.style.opacity = '0'; return }
+
+      const { laneGeom, lineSpans } = geometryOf(origin.page ?? main)
+      // Every OTHER page still gets its lane strips, so clicking a channel on a page the playhead
+      // is not on seeks there. Only the strips: the orb, its wake and the tracking lines stay on
+      // the page the music is actually on.
+      const inactiveLanes: LaneBox[] = []
+      if (origin.page) {
+        for (const p of main.querySelectorAll<HTMLElement>('[data-score-page]')) {
+          if (p === origin.page) continue
+          const r = p.getBoundingClientRect()
+          for (const l of geometryOf(p).laneGeom) inactiveLanes.push({ ...l, left: r.left, width: r.width })
+        }
       }
 
       // Clip to the scrolling viewport so nothing bleeds over the toolbar.
-      const visLanes = laneGeom
+      const visLanes: LaneBox[] = [
+        ...laneGeom.map(l => ({ ...l, left: pRect.left, width: pRect.width, active: true })),
+        ...inactiveLanes,
+      ]
         .filter(l => l.y >= mRect.top + 4 && l.y <= mRect.bottom - 4)
         .sort((a, b) => a.y - b.y)
         // The strip is fixed-position, so clip it to the scroller or it would swallow clicks
@@ -266,33 +384,56 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
         const l = createLane()
         lanes.push(l)
         armLane(l)
+        root.appendChild(l.ghost)
+        root.appendChild(l.ghostOrb)
         root.appendChild(l.trail)
         root.appendChild(l.wrap)
         root.appendChild(l.hit)
       }
       lanes.forEach((l, i) => {
         const on = i < visLanes.length
-        for (const el of [l.trail, l.wrap, l.hit]) el.style.display = on ? 'block' : 'none'
+        for (const el of [l.trail, l.wrap, l.hit, l.ghost, l.ghostOrb]) el.style.display = on ? 'block' : 'none'
       })
 
       // Subtle throb: a small swell and a touch of extra glow on each note onset.
       const orbScale = 1 + 0.12 * pulse
       const glow = `0 0 ${6 + 7 * pulse}px ${2 + 3 * pulse}px rgba(${GOLD},${(0.4 + 0.18 * pulse) * intensity})`
       const trailW = Math.max(0, screenX - startScreenX)
-      visLanes.forEach(({ y, hitTop, hitBottom }, i) => {
+      visLanes.forEach(({ y, hitTop, hitBottom, left, width, active }, i) => {
         const l = lanes[i]
-        l.trail.style.left = `${startScreenX}px`
-        l.trail.style.top = `${y - 8}px`
-        l.trail.style.width = `${trailW}px`
-        l.trail.style.opacity = `${intensity}`
-        l.wrap.style.transform = `translate(${screenX}px, ${y}px)`
-        l.wrap.style.opacity = `${intensity}`
-        l.orb.style.transform = `scale(${orbScale})`
-        l.orb.style.boxShadow = glow
-        l.tail.style.opacity = `${0.5 + 0.2 * pulse}`
-        // The hit strip spans the visible width of the staff card, and the gutter's height.
-        l.hit.style.left = `${pRect.left}px`
-        l.hit.style.width = `${Math.max(0, pRect.width)}px`
+        // The orb and its wake belong to the page the music is on. Lanes on other pages carry the
+        // hit strip alone — invisible, but live: clicking one seeks the cursor onto that page.
+        for (const el of [l.trail, l.wrap]) el.style.display = active ? 'block' : 'none'
+        if (active) {
+          l.trail.style.left = `${startScreenX}px`
+          l.trail.style.top = `${y - 8}px`
+          l.trail.style.width = `${trailW}px`
+          l.trail.style.opacity = `${intensity}`
+          l.wrap.style.transform = `translate(${screenX}px, ${y}px)`
+          l.wrap.style.opacity = `${intensity}`
+          l.orb.style.transform = `scale(${orbScale})`
+          l.orb.style.boxShadow = glow
+          l.tail.style.opacity = `${0.5 + 0.2 * pulse}`
+        }
+        // An inactive lane shows the dull cursor instead: the rail marks the whole placeable
+        // channel, and while the pointer is inside it a faded orb sits where a click would seek to.
+        const hovered = !active && hoverHit === l.hit && pointer !== null
+        l.ghost.style.display = active ? 'none' : 'block'
+        l.ghostOrb.style.display = hovered ? 'block' : 'none'
+        if (!active) {
+          l.ghost.style.left = `${left}px`
+          l.ghost.style.width = `${Math.max(0, width)}px`
+          l.ghost.style.top = `${y - 1}px`
+          l.ghost.style.opacity = `${hovered ? GHOST_HOVER_INTENSITY : GHOST_INTENSITY}`
+          if (hovered && pointer) {
+            l.ghostOrb.style.left = `${pointer.x - 7}px`
+            l.ghostOrb.style.top = `${y - 7}px`
+            l.ghostOrb.style.opacity = `${IDLE_INTENSITY}`
+          }
+        }
+        // The hit strip spans the visible width of its own page (or card), and the gutter's height.
+        l.hit.style.left = `${left}px`
+        l.hit.style.width = `${Math.max(0, width)}px`
         l.hit.style.top = `${hitTop}px`
         l.hit.style.height = `${Math.max(0, hitBottom - hitTop)}px`
       })

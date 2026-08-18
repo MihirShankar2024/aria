@@ -111,6 +111,8 @@ interface StaffCanvasProps {
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
   systemLayout?: SystemLayout
+  /** Page view: this canvas is one system on a page, so it never scrolls horizontally. */
+  pageMode?: boolean
   scrollSync?: ScrollSync
   pendingRestIds?: Set<string>
   isSelectMode?: boolean
@@ -213,6 +215,7 @@ export function StaffCanvas({
   tempoChanges = [],
   systemLayout,
   scrollSync,
+  pageMode = false,
   pendingRestIds,
   isSelectMode = false,
   selectedNoteIds,
@@ -1574,7 +1577,8 @@ export function StaffCanvas({
       data-staff-card="single"
       onScroll={() => { if (scrollRef.current) { scrollSync?.onScroll(scrollRef.current); setScrollLeft(scrollRef.current.scrollLeft) } }}
       className={
-        `relative ${cardClassName ?? 'bg-white'} rounded-lg px-4 py-8 block w-full select-none overflow-x-auto ` +
+        `relative ${cardClassName ?? (pageMode ? 'bg-transparent' : 'bg-white')} rounded-lg px-4 ` +
+        `py-8 ${pageMode ? 'overflow-hidden' : 'overflow-x-auto'} block w-full select-none ` +
         (readOnly ? 'cursor-default' : isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
       }
       onClick={readOnly ? undefined : handleClick}

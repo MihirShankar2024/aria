@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Trash2, Eraser, MousePointer2, Brush, Crosshair, StepForward, Music2, Plus } from 'lucide-react'
+import { Trash2, Eraser, MousePointer2, Brush, Crosshair, StepForward, Music2, BookOpen, Plus } from 'lucide-react'
 import { Toggle } from '../ui/toggle'
 import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
 import { Tooltip, TooltipTrigger, TooltipContent } from '../ui/tooltip'
@@ -97,6 +97,8 @@ interface DurationToolbarProps {
   onAdvanceOnPlaceChange: (v: boolean) => void
   transposedView: boolean
   onTransposedViewChange: (v: boolean) => void
+  pageView: boolean
+  onPageViewChange: (v: boolean) => void
   selectedNoteCount: number
   onDeleteSelected: () => void
   onMakeTuplet: (played: number, inSpaceOf: number) => void
@@ -149,6 +151,8 @@ export function DurationToolbar({
   onAdvanceOnPlaceChange,
   transposedView,
   onTransposedViewChange,
+  pageView,
+  onPageViewChange,
   selectedNoteCount,
   onDeleteSelected,
   onMakeTuplet,
@@ -424,6 +428,18 @@ export function DurationToolbar({
             className={TOGGLE_ITEM_CLASS + ' ml-1 data-[state=on]:bg-violet-500/25 data-[state=on]:text-violet-300'}
           >
             <Music2 className="h-3.5 w-3.5" />
+          </Toggle>
+        </DockTip>
+        <DockTip
+          name="Page view"
+          desc="Wrap the score onto pages instead of one endless scrolling line. Each page holds one full stack of instruments — as many measures as fit across the width — and the music continues on the next page below. Turn off to go back to scrolling right."
+        >
+          <Toggle
+            pressed={pageView}
+            onPressedChange={onPageViewChange}
+            className={TOGGLE_ITEM_CLASS + ' ml-1 data-[state=on]:bg-violet-500/25 data-[state=on]:text-violet-300'}
+          >
+            <BookOpen className="h-3.5 w-3.5" />
           </Toggle>
         </DockTip>
       </div>

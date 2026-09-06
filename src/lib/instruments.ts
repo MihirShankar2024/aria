@@ -11,6 +11,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 55,        // G3 concert
     comfortableMax: 79,        // G5 concert
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/trumpet-mp3.js',
+    midiProgram: 56,
   },
   piano: {
     key: 'piano',
@@ -22,6 +23,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 21,
     comfortableMax: 108,
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/acoustic_grand_piano-mp3.js',
+    midiProgram: 0,
   },
   violin: {
     key: 'violin',
@@ -33,6 +35,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 55,
     comfortableMax: 96,
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/violin-mp3.js',
+    midiProgram: 40,
   },
   alto_saxophone: {
     key: 'alto_saxophone',
@@ -44,6 +47,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 52,
     comfortableMax: 77,
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/alto_sax-mp3.js',
+    midiProgram: 65,
   },
   french_horn: {
     key: 'french_horn',
@@ -55,6 +59,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 41,
     comfortableMax: 72,
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/french_horn-mp3.js',
+    midiProgram: 60,
   },
   piano_bass: {
     key: 'piano_bass',
@@ -66,6 +71,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
     comfortableMin: 21,
     comfortableMax: 71,
     soundfontUrl: 'https://gleitz.github.io/midi-js-soundfonts/MusyngKite/acoustic_grand_piano-mp3.js',
+    midiProgram: 0,
   },
 }
 

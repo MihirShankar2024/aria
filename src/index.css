@@ -1,6 +1,20 @@
 @import "tailwindcss";
 @import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&family=Lora:ital,wght@0,400;0,500;1,400&display=swap");
 
+/*
+ * Bravura — the SMuFL reference music font. VexFlow draws notation as SVG outlines, but the
+ * annotation layer (dynamics, ornaments, hairpin labels) renders real text in this family, so
+ * without an @font-face those glyphs fall back to serif on any machine without Bravura installed.
+ * `font-display: block` avoids a flash of wrong glyphs while it loads. See public/fonts/README.md.
+ */
+@font-face {
+  font-family: "Bravura";
+  src: url("/fonts/Bravura.woff2") format("woff2");
+  font-weight: normal;
+  font-style: normal;
+  font-display: block;
+}
+
 :root {
   --card: #fdfdfd;
   --ring: #000000;
@@ -159,4 +173,55 @@ body {
 }
 .empty-track-hint {
   animation: empty-hint-in 0.6s ease-out both, empty-hint-float 4.5s ease-in-out 0.6s infinite backwards;
+}
+
+/*
+ * Print / PDF export.
+ *
+ * Page mode already lays the score out as one `[data-score-page]` sheet per system, so printing is
+ * a matter of stripping the app chrome and letting the browser flow those sheets onto paper. The
+ * sheets keep their padding (the engraved width is computed to sit inside it — see PAGE_INSET_X)
+ * but lose their screen styling: on paper a page is white, square-cornered and unshadowed.
+ *
+ * `break-inside: avoid` is what stops a system being sliced in half by a page break. There is no
+ * vertical page model in the layout engine — pagination is width-only — so the browser is left to
+ * decide how many systems fit down the sheet, which is exactly the job it is good at.
+ */
+@media print {
+  /* Anything the app draws around the score. */
+  [data-print-hide] {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background: #fff !important;
+    /* Scroll containers clip their overflow when printed; release them so every page is emitted. */
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  [data-print-root],
+  [data-print-root] * {
+    overflow: visible !important;
+  }
+
+  [data-print-root] {
+    padding: 0 !important;
+    height: auto !important;
+  }
+
+  [data-score-page] {
+    break-inside: avoid;
+    page-break-inside: avoid;   /* legacy spelling, still needed by Safari */
+    background: #fff !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    margin: 0 auto !important;
+  }
+
+  /* The staff cards inside a page carry their own screen background. */
+  [data-score-page] * {
+    box-shadow: none !important;
+  }
 }

@@ -148,6 +148,9 @@ interface GrandStaffCanvasProps {
   selectionDrag?: SelectionDrag | null
   onSelectDragStart?: (clientX: number, clientY: number) => void
   onSelectContribute?: (sourceId: string, keys: Set<string>) => void
+  /** Identity of this canvas inside the rubber band's contribution map. Page mode renders one
+   *  canvas per system for the SAME staves, so the part id alone would make them clobber each other. */
+  selectionSourceId?: string
   onMoveSelectionSteps?: (deltaSteps: number, keys: string[]) => void
   moveDragKeys?: Set<string>
   moveDragSteps?: number
@@ -202,6 +205,7 @@ export function GrandStaffCanvas({
   selectionDrag,
   onSelectDragStart,
   onSelectContribute,
+  selectionSourceId,
   onMoveSelectionSteps,
   moveDragKeys,
   moveDragSteps,
@@ -784,8 +788,9 @@ export function GrandStaffCanvas({
     // readOnly clones must never contribute — contributions are keyed by part id and a clone
     // would collide with (and clobber) the original's hits.
     if (readOnly || !isSelectMode || !onSelectContribute || !selectionDrag) return
+    const contribId = selectionSourceId ?? treblePart.id
     if (!layout || !containerRef.current) {
-      onSelectContribute(treblePart.id, new Set())
+      onSelectContribute(contribId, new Set())
       return
     }
     const rect = containerRef.current.getBoundingClientRect()
@@ -806,8 +811,8 @@ export function GrandStaffCanvas({
         })
       }
     }
-    onSelectContribute(treblePart.id, ids)
-  }, [selectionDrag, isSelectMode, layout, treblePart.id, onSelectContribute, readOnly])
+    onSelectContribute(contribId, ids)
+  }, [selectionDrag, isSelectMode, layout, treblePart.id, selectionSourceId, onSelectContribute, readOnly])
 
   // A notehead hit on either stave (for click-select / drag-move in select mode).
   const noteHeadAtAny = (x: number, y: number): { note: NoteGeometry; pitchIndex: number } | null =>
@@ -1292,6 +1297,40 @@ export function GrandStaffCanvas({
   const pasteRef = useRef(pasteFromClipboard)
   pasteRef.current = pasteFromClipboard
 
+  // Ending a hover session: the pointer is no longer over this staff, so drop the edit cursor
+  // and close out anything it was in the middle of.
+  const leaveStaff = () => {
+    mouseInStaffRef.current = false
+    setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
+    if (glyphEdit) setGlyphEdit(null)
+    if (!insertSession) setInsertHover(null)
+    endErase()
+    if (broomingRef.current) commitBroom()
+    if (moveDrag) { commitMove(moveDrag); setMoveDrag(null) }
+  }
+  const leaveStaffRef = useRef(leaveStaff)
+  leaveStaffRef.current = leaveStaff
+
+  // Safety net for the card's own mouseLeave. Overlays float on top of the staff — the playback
+  // cursor's lane strip sits just above it and dips into the card's top padding — so the pointer
+  // can pass out of the card through one of them, and a boundary event is missed entirely when
+  // such an overlay is repositioned, shown or hidden under the pointer between mouse events. The
+  // edit cursor then stays frozen on the staff (and the staff keeps claiming the keyboard) while
+  // the mouse is elsewhere. Geometry decides instead: any mousemove whose target is outside this
+  // card ends the session, whatever boundary events the card did or didn't hear.
+  useEffect(() => {
+    if (readOnly) return
+    const onMove = (e: MouseEvent) => {
+      if (!mouseInStaffRef.current) return
+      const card = scrollRef.current
+      const target = e.target as Node | null
+      if (card && target && card.contains(target)) return
+      leaveStaffRef.current()
+    }
+    window.addEventListener('mousemove', onMove)
+    return () => window.removeEventListener('mousemove', onMove)
+  }, [readOnly])
+
   const previewNextSlotX = (stave: 'treble' | 'bass', mIdx: number): number => {
     if (!layout) return keyboardCursor?.x ?? 0
     const g = layout.measures[mIdx]
@@ -1496,7 +1535,7 @@ export function GrandStaffCanvas({
     if (tm && measureBeatCount(tm) > 0.001) {
       const full = incompleteVoices(tm, effectiveTimeSigAt(treblePart.measures, i, timeSig)).length === 0
       elems.push(
-        <div key={`t-${i}`} className="absolute pointer-events-none" style={{
+        <div key={`t-${i}`} data-print-hide className="absolute pointer-events-none" style={{
           left: g.x, top: TREBLE_TOP_Y, width: g.width, height: TREBLE_BOTTOM_Y - TREBLE_TOP_Y,
           background: full ? 'rgba(34,197,94,0.06)' : 'rgba(239,68,68,0.10)',
           borderTop: `1.5px solid ${full ? 'rgba(34,197,94,0.25)' : 'rgba(239,68,68,0.35)'}`,
@@ -1508,7 +1547,7 @@ export function GrandStaffCanvas({
     if (bm && measureBeatCount(bm) > 0.001) {
       const full = incompleteVoices(bm, effectiveTimeSigAt(bassPart.measures, i, timeSig)).length === 0
       elems.push(
-        <div key={`b-${i}`} className="absolute pointer-events-none" style={{
+        <div key={`b-${i}`} data-print-hide className="absolute pointer-events-none" style={{
           left: g.x, top: BASS_TOP_Y, width: g.width, height: BASS_BOTTOM_Y - BASS_TOP_Y,
           background: full ? 'rgba(34,197,94,0.06)' : 'rgba(239,68,68,0.10)',
           borderTop: `1.5px solid ${full ? 'rgba(34,197,94,0.25)' : 'rgba(239,68,68,0.35)'}`,
@@ -1588,15 +1627,7 @@ export function GrandStaffCanvas({
       onMouseUp={readOnly ? undefined : handleMouseUp}
       onMouseMove={readOnly ? undefined : handleMouseMove}
       onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
-      onMouseLeave={readOnly ? undefined : () => {
-        mouseInStaffRef.current = false
-        setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
-        if (glyphEdit) setGlyphEdit(null)
-        if (!insertSession) setInsertHover(null)
-        endErase()
-        if (broomingRef.current) commitBroom()
-        if (moveDrag) { commitMove(moveDrag); setMoveDrag(null) }
-      }}
+      onMouseLeave={readOnly ? undefined : leaveStaff}
     >
       <div className="relative inline-block">
         <div ref={containerRef} />
@@ -1982,6 +2013,7 @@ export function GrandStaffCanvas({
           right of the staff lines. Anchored to the card's right edge. */}
       {isEmptyTrack && layout && (
         <div
+          data-print-hide
           className="empty-track-hint absolute pointer-events-none select-none flex flex-col items-end gap-2.5 text-right"
           style={{
             right: 32,

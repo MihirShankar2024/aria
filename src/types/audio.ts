@@ -22,6 +22,7 @@ export interface InstrumentConfig {
   comfortableMin: number    // idiomatic low
   comfortableMax: number    // idiomatic high
   soundfontUrl: string      // URL template for samples
+  midiProgram: number       // General MIDI program number (0-127), for MIDI/MusicXML export
 }
 
 export interface PitchEvent {

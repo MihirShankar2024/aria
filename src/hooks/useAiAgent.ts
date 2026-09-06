@@ -4,9 +4,9 @@ import type { Score } from '../types/score'
 import type { ScoreAction } from '../state/actions'
 import { scoreReducer } from '../state/scoreReducer'
 import { fetchClaude } from '../api/claude'
-import { SYSTEM_PROMPT } from '../lib/ai/systemPrompt'
+import { SYSTEM_PROMPT, RESPOND_MODE_SUFFIX } from '../lib/ai/systemPrompt'
 import { scoreForAi, projectMeasureById, describeNewParts, type AiSelection } from '../lib/ai/serializeForAi'
-import { AI_TOOLS } from '../lib/ai/tools'
+import { AI_TOOLS, READ_ONLY_TOOLS, EDIT_TOOLS } from '../lib/ai/tools'
 import { executeToolCall } from '../lib/ai/executor'
 import { routeModel } from '../lib/ai/router'
 import { describeActivity } from '../lib/ai/activity'
@@ -20,6 +20,14 @@ const MAX_ITERATIONS = 20
 // Tool calls that change measure structure or meter. Executed before note-entry calls within a turn
 // so capacity checks see the intended time signature / measure set (see the loop below).
 const STRUCTURE_FIRST = new Set(['setTimeSig', 'setKeySig', 'addMeasures', 'insertMeasures', 'removeMeasures', 'addPart', 'addPianoPart'])
+
+/**
+ * What the panel's Edit/Respond toggle selects.
+ * - 'edit'    — the full agent: all tools, edits staged for approval. Unchanged behaviour.
+ * - 'respond' — read the score and answer. Only READ_ONLY_TOOLS are sent, so an edit is not
+ *               something the model declines to do; it is something it cannot express.
+ */
+export type AiMode = 'edit' | 'respond'
 
 /** A pending in-chat question the model raised via the `askUser` tool. */
 export interface PendingQuestion {
@@ -95,7 +103,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     setTurns(ts => ts.map(t => (t.id === id ? { ...t, ...patch } : t)))
   }, [])
 
-  const send = useCallback(async (prompt: string, score: Score, selection: AiSelection, transposedView = false, deep = false) => {
+  const send = useCallback(async (prompt: string, score: Score, selection: AiSelection, transposedView = false, deep = false, mode: AiMode = 'edit') => {
     setError(null)
     setPending(true)
     cancelledRef.current = false
@@ -110,8 +118,11 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
     const asstId = newTurnId()
     setTurns(ts => [...ts, { id: newTurnId(), role: 'user', text: prompt }, { id: asstId, role: 'assistant', status: 'working', activity: 'Reading the score' }])
 
+    // The cached block stays byte-identical in both modes so its breakpoint keeps hitting; respond
+    // mode adds a small uncached block AFTER it, which leaves that prefix untouched.
     const system: Anthropic.Messages.TextBlockParam[] = [
       { type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } },
+      ...(mode === 'respond' ? [{ type: 'text' as const, text: RESPOND_MODE_SUFFIX }] : []),
     ]
     const messages: Anthropic.Messages.MessageParam[] = [
       ...historyRef.current,
@@ -142,7 +153,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
         // means watching drafts destined for the bin. The `activity` ticker fills the space instead.
         const t0 = performance.now()
         const res = await fetchClaude(
-          { model: route.model, max_tokens: 8000, thinking: route.thinking, system, messages: withRollingCache(messages), tools: AI_TOOLS },
+          { model: route.model, max_tokens: 8000, thinking: route.thinking, system, messages: withRollingCache(messages), tools: mode === 'respond' ? READ_ONLY_TOOLS : AI_TOOLS },
           undefined,
           controller.signal,
         )
@@ -188,6 +199,18 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
             const answer = await ask({ text: input.question ?? 'Choose:', options: input.options ?? [], multiSelect: !!input.multiSelect })
             patchTurn(asstId, { question: undefined })
             toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: answer })
+            continue
+          }
+          // Belt and braces. The editing tools aren't in the request at all in respond mode, so this
+          // is unreachable by construction — but staging an action here would silently break the
+          // mode's one promise, so it's checked rather than assumed.
+          if (mode === 'respond' && EDIT_TOOLS.has(block.name)) {
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: block.id,
+              is_error: true,
+              content: JSON.stringify({ ok: false, reason: 'read_only_mode', detail: 'You are in respond mode and cannot edit the score. Answer the question instead.' }),
+            })
             continue
           }
           const outcome = executeToolCall(working, block.name, block.input as Record<string, unknown>, transposedView)
@@ -280,6 +303,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
       const stagedEdit = stagedActions.length ? { actions: stagedActions } : undefined
       const fallback = cancelledRef.current
         ? (stagedEdit ? 'Stopped — here’s what I had so far.' : 'Stopped.')
+        : mode === 'respond' ? ''
         : (stagedEdit ? 'Made the requested edits.' : '')
       patchTurn(asstId, { status: 'done', text: finalText || fallback, staged: stagedEdit, question: undefined, activity: undefined })
 
@@ -290,7 +314,7 @@ export function useAiAgent(dispatchBatch: (actions: ScoreAction[]) => void) {
       historyRef.current = [
         ...historyRef.current,
         { role: 'user', content: prompt } as Anthropic.Messages.MessageParam,
-        { role: 'assistant', content: finalText || '(made edits)' } as Anthropic.Messages.MessageParam,
+        { role: 'assistant', content: finalText || (mode === 'respond' ? '(answered)' : '(made edits)') } as Anthropic.Messages.MessageParam,
       ].slice(-6)
     } catch (err) {
       // Stop aborts the in-flight request, which surfaces here as an AbortError. That's a user action,

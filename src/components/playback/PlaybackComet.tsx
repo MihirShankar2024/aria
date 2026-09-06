@@ -22,11 +22,17 @@ const SINGLE_TOP = staffTop(48)             // lone staff (StaffCanvas STAVE_Y =
 const GOLD = '251,191,36'         // amber-400 — the core glow
 const GOLD_BRIGHT = '253,230,138' // amber-200 — hot inner highlight
 
-// The invisible click/drag target fills the gutter between two staff cards, minus this much
-// breathing room at each end so the strip never overlaps a card and steals its clicks.
+// The invisible click/drag target is a short band on the row the orb rides. It keeps this much
+// breathing room from the cards on either side, so the strip never overlaps one and steals its clicks.
 const HIT_INSET = 4
 // …but never shrinks below this, so a tight gutter is still comfortable to hit.
 const MIN_HIT_HEIGHT = 22
+// …and never grows past this either. The strip is the dot's own row, not "all the empty space
+// going spare": a loose gutter (or the headroom above a lone staff) would otherwise turn into a
+// tall invisible band that arms a scrub, and glows the cursor, nowhere near the orb.
+const MAX_HIT_HEIGHT = 28
+// The band height a lane may claim from the space available to it.
+const clampHit = (available: number) => Math.min(MAX_HIT_HEIGHT, Math.max(MIN_HIT_HEIGHT, available))
 // Movement under this many px between mousedown and mouseup counts as a click, not a drag.
 const CLICK_SLOP = 3
 // How bright the cursor sits when parked, when the pointer is over a lane, and while playing.
@@ -57,7 +63,7 @@ interface Props {
 // Positions are driven imperatively in the rAF loop, so playback never re-renders React.
 function createLane() {
   const hit = document.createElement('div')
-  // Height is set per-frame from the gutter the lane sits in.
+  // A short band on the orb's row — height is set per-frame from the channel the lane sits in.
   hit.style.cssText = 'position:absolute;pointer-events:auto;cursor:pointer;'
 
   const trail = document.createElement('div')
@@ -222,13 +228,14 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
           lineSpans.push({ top: svgTop + SINGLE_TOP - GUIDE_EXT, bottom: svgTop + SINGLE_TOP + STAFF_SPAN + GUIDE_EXT })
         }
       }
-      // The whole gutter between two cards is dead space, so hand all of it (bar a few px at
-      // each edge) to the lane's hit strip — the orb is easy to grab anywhere in the channel.
+      // The hit strip is a short band on the orb's own row, centred in the gutter: wide enough to
+      // click anywhere along the channel to seek, short enough that it stays recognisably "where
+      // the dot lives" however far apart the cards drift.
       for (let i = 0; i < rects.length - 1; i++) {
         const top = rects[i].box.bottom
         const bottom = rects[i + 1].box.top
         const y = (top + bottom) / 2
-        const half = Math.max(MIN_HIT_HEIGHT, bottom - top - 2 * HIT_INSET) / 2
+        const half = clampHit(bottom - top - 2 * HIT_INSET) / 2
         laneGeom.push({ y, hitTop: y - half, hitBottom: y + half })
       }
       // Single solo staff: there is no gutter between cards to ride, so the lane goes ABOVE the
@@ -239,8 +246,10 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
       // so the lane steals no note-entry clicks), it sits right beside the label the orb relates
       // to, and it stays inside the card's own block instead of floating past its edge.
       if (laneGeom.length === 0 && rects.length > 0) {
-        const { el, rect } = rects[0]
+        const { el, rect, kind } = rects[0]
         const svgTop = rect.top + CARD_PY
+        // The staff's own guide lines start here — a grand staff's treble sits higher than a lone one.
+        const guideTop = svgTop + (kind === 'grand' ? TREBLE_TOP : SINGLE_TOP) - GUIDE_EXT
         // The header lives outside the card, just above it — but not as a direct sibling (the
         // canvas wraps its card in its own positioning div), so walk up until an ancestor owns
         // one. Falls back to the card's top padding when it is missing, or sits below (an AI-diff
@@ -253,13 +262,14 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
         const y = hRect && hRect.bottom <= rect.top + 1
           ? hRect.top + hRect.height / 2
           : rect.top + CARD_PY / 2
-        // The strip runs from the top of the block down to just above the staff's guide lines —
-        // any lower and it would start eating clicks meant for note entry.
-        const hitBottom = svgTop + SINGLE_TOP - GUIDE_EXT - HIT_INSET
+        // Same short band as a gutter lane, centred on the orb — NOT the whole headroom above the
+        // staff. It is still clipped to stay clear of the guide lines, so it can never eat a click
+        // meant for note entry on a high ledger note.
+        const half = clampHit(hRect?.height ?? CARD_PY) / 2
         laneGeom.push({
           y,
-          hitTop: Math.min((hRect?.top ?? rect.top) - HIT_INSET, y - MIN_HIT_HEIGHT / 2),
-          hitBottom: Math.max(hitBottom, y + MIN_HIT_HEIGHT / 2),
+          hitTop: y - half,
+          hitBottom: Math.min(y + half, guideTop - HIT_INSET),
         })
       }
       return { laneGeom, lineSpans }
@@ -310,18 +320,33 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
     window.addEventListener('mousemove', onWindowMove)
     window.addEventListener('mouseup', onWindowUp)
 
+    /**
+     * Put the overlay away when there is nothing to draw. Fading the root is not enough on its own:
+     * an opacity-0 strip still hit-tests, and a frame that bails out leaves every lane frozen at the
+     * screen position it last held — while the score underneath keeps moving (scrolling, re-paging,
+     * a sidebar opening). A strip left live then becomes an invisible band across the staff that
+     * swallows note-entry clicks. The main path re-sets `display` on every lane element each frame,
+     * so parked lanes come back on their own as soon as there is a comet to show again.
+     */
+    const park = () => {
+      root.style.opacity = '0'
+      for (const l of lanes) for (const el of [l.trail, l.wrap, l.hit, l.ghost, l.ghostOrb]) el.style.display = 'none'
+      hovering = false
+      hoverHit = null
+    }
+
     const tick = () => {
       raf = requestAnimationFrame(tick)
       const v = getPlaybackVisual()
       const main = mainRef.current
       const origin = main ? originFor(v?.systemIndex) : null
-      if (!v || !main || !origin) { root.style.opacity = '0'; return }
+      if (!v || !main || !origin) { park(); return }
 
       // In page mode the comet lives entirely within the page the playhead is on: that page bounds
       // it horizontally and supplies the staves it spans. In scroll mode the primary scroll
       // container plays both roles, exactly as before.
       const bounds = origin.page ?? scrollSync.getPrimaryScroll()
-      if (!bounds) { root.style.opacity = '0'; return }
+      if (!bounds) { park(); return }
 
       // Page mode's answer to scroll mode's horizontal auto-scroll: when the music crosses onto a
       // new sheet, bring that sheet into view. Only while playing — a parked cursor must never yank
@@ -338,7 +363,7 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
       // Where the elapsed trail begins on screen, clamped into the card so the band never
       // spills left of the staff even after the music has scrolled far past the start.
       const startScreenX = Math.max(pRect.left, origin.left + v.startX - origin.scrollLeft)
-      if (screenX < pRect.left - 4 || screenX > pRect.right + 4) { root.style.opacity = '0'; return }
+      if (screenX < pRect.left - 4 || screenX > pRect.right + 4) { park(); return }
 
       const { laneGeom, lineSpans } = geometryOf(origin.page ?? main)
       // Every OTHER page still gets its lane strips, so clicking a channel on a page the playhead

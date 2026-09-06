@@ -18,6 +18,11 @@ import { groupParts, partsOf, computeTrackReviewPlan, computeGlobalChangeChips, 
 import type { AiSelection } from '../../lib/ai/serializeForAi'
 import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
+import { FileMenu } from './FileMenu'
+import { ExportDialog } from './ExportDialog'
+import { printWhenReady, setPrintPageSize } from '../../lib/export/print'
+import { exportScore } from '../../lib/export'
+import { PAGE_SIZES, pageContentWidth, type PageSizeId } from '../../lib/export/pageSize'
 import { PlaybackBar } from '../playback/PlaybackBar'
 import { PlaybackComet } from '../playback/PlaybackComet'
 import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type StaffSpec, type SystemLayout } from '../../lib/vexflow/renderer'
@@ -26,10 +31,10 @@ import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
 import { transposeChromatic, diatonicStep, transposeKeySigForDisplay, transposeMeasuresForDisplay } from '../../lib/transposition/transpose'
-import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, type SelectionDrag } from './noteSelection'
+import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, sameSelection, type SelectionDrag } from './noteSelection'
 import { setClipboard } from './clipboard'
 import type { PendingRest } from './useDeleteTrail'
-import type { Part, Duration, Accidental, ArticulationType, NoteEvent, Tie, Annotation, VoiceNumber, Score } from '../../types/score'
+import type { Part, Duration, Accidental, ArticulationType, NoteEvent, Tie, Annotation, VoiceNumber, Score, Measure, KeySig, TimeSig } from '../../types/score'
 import { scoreReducer } from '../../state/scoreReducer'
 
 const EMPTY_TIES: Tie[] = []
@@ -145,6 +150,10 @@ export function ScoreEditor() {
   const [pageView, setPageView] = useState(false)
   // Usable page width, measured from the score pane. 0 until the first layout effect runs.
   const [pageWidth, setPageWidth] = useState(0)
+  // Paper size for page mode. 'fit' keeps the fluid, pane-width behaviour; a real size pins the
+  // engraved width so page mode is WYSIWYG and a print is reproducible at any window size.
+  const [pageSize, setPageSize] = useState<PageSizeId>('fit')
+  const [exportOpen, setExportOpen] = useState(false)
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set())
   // Cross-track rubber band. Owned here (in client coords) and tracked at the window level so a
   // single drag can span multiple track canvases and survive the pointer crossing between them.
@@ -161,7 +170,11 @@ export function ScoreEditor() {
     selContribRef.current.set(sourceId, keys)
     const union = new Set<string>()
     for (const set of selContribRef.current.values()) for (const k of set) union.add(k)
-    setSelectedNoteIds(union)
+    // Bail out when nothing actually changed. A canvas re-contributes whenever its `layout`
+    // object changes identity, so an unconditional setState here closes a feedback loop
+    // (contribute → re-render → new layout → contribute → ...) that React kills with
+    // "Maximum update depth exceeded".
+    setSelectedNoteIds(prev => (sameSelection(prev, union) ? prev : union))
   }, [])
   const isDragging = selectionDrag !== null
   useEffect(() => {
@@ -254,10 +267,34 @@ export function ScoreEditor() {
 
   // Page mode's layout: the same specs broken into page-width systems, each justified to the page.
   // Null in scroll mode, and while the page width is still unmeasured on the first paint.
+  // A chosen paper size overrides the measured width: the same score must break onto the same
+  // systems regardless of how wide the window happens to be, or a PDF is not reproducible.
+  const fixedWidth = pageContentWidth(pageSize)
+  const engravedWidth = fixedWidth === null ? pageWidth : Math.max(0, fixedWidth - PAGE_INSET_X)
   const pages = useMemo(
-    () => (pageView && pageWidth > 0 ? paginate(staffSpecs, pageWidth) : null),
-    [pageView, pageWidth, staffSpecs],
+    () => (pageView && engravedWidth > 0 ? paginate(staffSpecs, engravedWidth) : null),
+    [pageView, engravedWidth, staffSpecs],
   )
+
+  // Printing needs the paginated layout, so it switches page mode on (and a real paper size) before
+  // handing off to the browser, then restores whatever the user had. `printWhenReady` waits for the
+  // re-layout and for Bravura to load, so the PDF never captures the old width or fallback glyphs.
+  const printScore = useCallback(() => {
+    const priorView = pageView
+    const priorSize = pageSize
+    const size = pageSize === 'fit' ? 'letter' : pageSize
+    setPrintPageSize(PAGE_SIZES[size].cssSize)
+    setPageView(true)
+    setPageSize(size)
+    printWhenReady(() => {
+      setPageView(priorView)
+      setPageSize(priorSize)
+    })
+  }, [pageView, pageSize])
+  // The keydown handler is registered once, so it reaches the current printScore through a ref
+  // rather than closing over a stale one.
+  const printScoreRef = useRef<() => void>(() => {})
+  useEffect(() => { printScoreRef.current = printScore }, [printScore])
 
   const {
     getPlaybackVisual, timeAtContentX, revealCursor, getHomeSec: getHomeSecImpl, getDomainEndSec,
@@ -270,13 +307,14 @@ export function ScoreEditor() {
   // own padding and the staff card's padding sit inside it and must come off the top.
   useEffect(() => {
     const el = mainRef.current
-    if (!el || !pageView) return
+    // A pinned paper size makes the pane width irrelevant, so skip the observer entirely.
+    if (!el || !pageView || pageSize !== 'fit') return
     const observer = new ResizeObserver(([entry]) => {
       setPageWidth(Math.max(0, entry.contentRect.width - PAGE_INSET_X))
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [pageView])
+  }, [pageView, pageSize])
 
   // The cursor must stay inside the seek domain: editing the score or changing the selection can
   // move (or shrink) it out from under a parked cursor.
@@ -398,6 +436,25 @@ export function ScoreEditor() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      // File shortcuts. Each preventDefault()s so the browser's own Save/Print doesn't run instead:
+      // its print would capture the current layout rather than the paginated one.
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        // Saving is async now (audio export shares the path); a failure here is reported by the
+        // export dialog's own error line, so the shortcut only needs to not reject unhandled.
+        void exportScore(scoreRef.current, 'aria').catch(() => setExportOpen(true))
+        return
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault()
+        setExportOpen(true)
+        return
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault()
+        printScoreRef.current()
+        return
+      }
       // Undo / redo
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
@@ -791,6 +848,20 @@ export function ScoreEditor() {
   const groups = groupParts(score.parts)
   const measureCount = Math.max(1, ...score.parts.map(p => p.measures.length))
 
+  // Page mode re-slices every part per system during render. Memoized on the inputs those slices
+  // derive from, so unrelated re-renders (a pointer move mid rubber-band drag) hand each canvas
+  // the SAME measure array it already has instead of an equal-but-new one.
+  const sliceCache = useMemo(
+    () => new Map<string, { measures: Measure[]; keySig: KeySig; timeSig: TimeSig }>(),
+    [score, previewScore, pages],
+  )
+  // Same discipline for the grand staff, which re-lays out on its *part objects* changing
+  // identity — so the page-mode `{ ...part, measures }` spread must be cached too.
+  const slicedPartCache = useMemo(
+    () => new Map<string, Part>(),
+    [score, previewScore, pages],
+  )
+
   // The sidebar mirrors the staves during review — including the AI's not-yet-approved additions,
   // tinted to match their gold/red staff. Without this a track the AI added shows on the score but
   // is missing from the instruments list until approve.
@@ -871,8 +942,9 @@ export function ScoreEditor() {
   return (
     <div className="relative min-h-screen text-white flex flex-col">
       {/* AI prompt box: native Score → Claude tool use → commands.* → staged diff → approve. */}
+      <div data-print-hide className="contents">
       <AiPromptBox
-        onSubmit={(prompt, deep) => {
+        onSubmit={(prompt, deep, mode) => {
           const selection: AiSelection = {
             partIds: [...new Set(score.parts.filter(p => p.measures.some(m => m.notes.some(n => selectedNoteIds.has(n.id)))).map(p => p.id))],
             measureNumbers: [...new Set(score.parts.flatMap(p => p.measures.filter(m => m.notes.some(n => selectedNoteIds.has(n.id))).map(m => m.number)))],
@@ -881,7 +953,7 @@ export function ScoreEditor() {
           }
           // Stacked prompts extend the pending review: each new turn stages against the
           // AI-version score, so one Approve later applies everything in order.
-          return ai.send(prompt, previewScore ?? score, selection, transposedView, deep)
+          return ai.send(prompt, previewScore ?? score, selection, transposedView, deep, mode)
         }}
         turns={ai.turns}
         pending={ai.pending}
@@ -890,8 +962,10 @@ export function ScoreEditor() {
         onCancel={ai.cancel}
         onClearChat={ai.clearChat}
       />
+      </div>
       {/* Branch review: A/B playback toggle + the single approve/discard surface. */}
       {reviewActive && (
+        <div data-print-hide className="contents">
         <ReviewBar
           chips={globalChips}
           target={reviewPlaybackTarget}
@@ -902,6 +976,7 @@ export function ScoreEditor() {
           onDiscard={() => { reset(); ai.discardAll() }}
           busy={ai.pending}
         />
+        </div>
       )}
       {/* Cross-track rubber band: one box in client coords so it spans every staff seamlessly. */}
       {selectionDrag && (
@@ -930,7 +1005,7 @@ export function ScoreEditor() {
       )}
 
       {/* Toolbar — floats at the top of the viewport over the score while scrolling. */}
-      <div className="sticky top-0 z-30 px-6 py-3 border-b border-white/10 bg-black/40 backdrop-blur-md">
+      <div data-print-hide className="sticky top-0 z-30 px-6 py-3 border-b border-white/10 bg-black/40 backdrop-blur-md">
         <DurationToolbar
           selectedDuration={selectedDuration}
           onDurationChange={setSelectedDuration}
@@ -987,6 +1062,7 @@ export function ScoreEditor() {
 
       {/* Body: sidebar + score */}
       <div className="flex flex-1 overflow-hidden">
+        <div data-print-hide className="contents">
         <PartsSidebar
           parts={sidebar.parts}
           tones={sidebar.tones}
@@ -999,9 +1075,10 @@ export function ScoreEditor() {
             return next
           })}
         />
+        </div>
 
         {/* Review opens the gaps between tracks so the comet's lane clears the diff bubbles. */}
-        <main ref={mainRef} className={`flex-1 px-6 pt-3 pb-8 overflow-y-auto ${reviewPlan ? 'space-y-6' : 'space-y-3'}`}>
+        <main ref={mainRef} data-print-root className={`flex-1 px-6 pt-3 pb-8 overflow-y-auto ${reviewPlan ? 'space-y-6' : 'space-y-3'}`}>
           {(() => {
             // Renders one track group (header + staff). During review, `source` picks which
             // score's sigs/tempo the staff draws (live for originals, preview for clones and
@@ -1037,6 +1114,12 @@ export function ScoreEditor() {
                 if (!opts.system) {
                   return { measures: part.measures, keySig: opts.source.globalKeySig, timeSig: opts.source.globalTimeSig }
                 }
+                // Cached (see `sliceCache`): the sliced arrays must keep their identity across
+                // parent re-renders, or every page re-runs a full VexFlow layout on each pointer
+                // move — and each new layout re-fires the canvases' selection contribution.
+                const cacheKey = `${part.id}::${opts.keySuffix ?? ''}::${opts.system.index}`
+                const cached = sliceCache.get(cacheKey)
+                if (cached) return cached
                 const s = sliceStaffSpec(
                   {
                     measures: part.measures,
@@ -1046,7 +1129,23 @@ export function ScoreEditor() {
                   },
                   opts.system.range,
                 )
-                return { measures: s.measures, keySig: s.keySig, timeSig: s.timeSig }
+                const out = { measures: s.measures, keySig: s.keySig, timeSig: s.timeSig }
+                sliceCache.set(cacheKey, out)
+                return out
+              }
+              // Rubber-band contributions are keyed per canvas. In page mode the same part is drawn
+              // once per system, so each canvas needs its own key — otherwise the later pages (which
+              // see no hits) wipe out the hits from the page the user actually dragged over.
+              const selectionSourceId = (partId: string) =>
+                opts.system ? `${partId}::sys${opts.system.index}` : undefined
+              // A part narrowed to this page's measures, with a stable identity (see above).
+              const slicedPart = (part: Part, measures: Measure[]): Part => {
+                const cacheKey = `${part.id}::${opts.keySuffix ?? ''}::${opts.system?.index ?? ''}`
+                const cached = slicedPartCache.get(cacheKey)
+                if (cached) return cached
+                const out = { ...part, measures }
+                slicedPartCache.set(cacheKey, out)
+                return out
               }
               // Every page labels its own staves (a reader shouldn't have to scroll back to learn
               // which line is which), but the measures control belongs to the score, not the page —
@@ -1078,14 +1177,15 @@ export function ScoreEditor() {
                   >
                     {!opts.headerBelow && header}
                     <GrandStaffCanvas
-                      treblePart={opts.system ? { ...group.treble, measures: treble.measures } : group.treble}
-                      bassPart={opts.system ? { ...group.bass, measures: bass.measures } : group.bass}
+                      treblePart={opts.system ? slicedPart(group.treble, treble.measures) : group.treble}
+                      bassPart={opts.system ? slicedPart(group.bass, bass.measures) : group.bass}
                       trebleAnnotations={group.treble.annotations ?? EMPTY_ANNOTATIONS}
                       bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
                       timeSig={treble.timeSig}
                       keySig={treble.keySig}
                       {...commonCanvasProps}
                       {...canvasOverrides}
+                      selectionSourceId={selectionSourceId(group.treble.id)}
                     />
                     {opts.headerBelow && header}
                   </div>
@@ -1117,6 +1217,7 @@ export function ScoreEditor() {
                     annotations={part.annotations ?? EMPTY_ANNOTATIONS}
                     {...commonCanvasProps}
                     {...canvasOverrides}
+                    selectionSourceId={selectionSourceId(part.id)}
                     onCursorChange={(c) => { aiCursorRef.current = c }}
                   />
                   {opts.headerBelow && header}
@@ -1134,6 +1235,8 @@ export function ScoreEditor() {
                   data-score-page=""
                   data-system-index={i}
                   className="rounded-2xl bg-neutral-200 px-4 py-3 shadow-lg shadow-black/20"
+                  // A pinned paper size gives every sheet the same real width; 'fit' leaves it fluid.
+                  style={fixedWidth === null ? undefined : { width: fixedWidth, marginInline: 'auto' }}
                 >
                   {groups.map(group =>
                     renderGroup(group, {
@@ -1195,6 +1298,7 @@ export function ScoreEditor() {
 
       {/* The cursor exists as soon as there is anything to play — parked on the first note. */}
       {hasSoundingContent(playbackScore) && (
+        <div data-print-hide className="contents">
         <PlaybackComet
           status={status}
           getPlaybackVisual={getPlaybackVisual}
@@ -1205,10 +1309,11 @@ export function ScoreEditor() {
           onScrubMove={scrubTo}
           onScrubEnd={handleScrubEnd}
         />
+        </div>
       )}
 
       {/* Playback bar + add instrument, grouped to fit within the left column width */}
-      <footer className="sticky bottom-0 px-6 py-4 border-t border-white/10 bg-black/30 backdrop-blur-sm">
+      <footer data-print-hide className="sticky bottom-0 px-6 py-4 border-t border-white/10 bg-black/30 backdrop-blur-sm">
         <div className="w-fit flex items-center gap-2">
           <PlaybackBar
             score={playbackScore}
@@ -1219,8 +1324,23 @@ export function ScoreEditor() {
             atStart={atStart}
           />
           <AddInstrumentButton dispatch={dispatch} />
+          <FileMenu
+            score={score}
+            dispatch={dispatch}
+            onExport={() => setExportOpen(true)}
+            onPrint={printScore}
+          />
         </div>
       </footer>
+
+      <ExportDialog
+        score={score}
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        pageSize={pageSize}
+        onPageSizeChange={setPageSize}
+        onPrint={printScore}
+      />
 
       <RemoveTrackDialog
         trackName={removeTarget?.name ?? null}
@@ -1306,6 +1426,7 @@ function TrackHeader({
       <div className="flex-1" />
       {onAddMeasures && (
       <button
+        data-print-hide
         onClick={onAddMeasures}
         title="Add or remove measures"
         className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider transition ${action}`}

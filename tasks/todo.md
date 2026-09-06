@@ -568,3 +568,192 @@ or more instruments nothing changes — the orb goes back to the gutter.
   across a break) was still returning the OLD page's x at the exact moment the new page's first
   note sounds. Now `t >= b.time` hands over to the new page. Covered by regression tests in
   `timeline.test.ts` — verified to fail (500 vs 100) without the fix.
+
+# Export — MusicXML, MIDI, native .aria, PDF ✅ DONE
+
+Aria had no way to get a score out of the browser: no persistence, no download plumbing, and
+closing the tab lost the work. This adds the four formats a notation editor is expected to have,
+matching what MuseScore/Sibelius/Dorico offer. `docs/prd.html` already specified this trio
+(MusicXML 3.1, MIDI via `@tonejs/midi`, PDF via print CSS), so this executes an existing decision.
+
+## What shipped
+
+- **Bravura is now bundled** (`public/fonts/Bravura.woff2` + `@font-face` in `index.css`). It was
+  referenced as a CSS `font-family` in five places with no font file — dynamics, ornaments and
+  hairpin labels silently fell back to serif on any machine without Bravura installed locally.
+  This was a live rendering bug, not only a print one. VexFlow draws notation as SVG outlines, so
+  only the annotation layer needed it.
+- **`src/lib/export/`** — `download.ts` (the single blob/anchor path), `native.ts` (`.aria`
+  envelope), `midi.ts`, `mxl.ts`, `pageSize.ts`, `print.ts`, `partGroups.ts`, `index.ts` (format
+  registry + `exportScore`).
+- **MusicXML serializer rewritten.** The existing `scoreToMusicXML` was good on divisions and
+  tuplets but unused, untested, and would have imported wrongly: no `<clef>` (everything treble),
+  no `<transpose>` (a Bb trumpet landed a tone off), tie *starts* without *stops*, no `<tied>`
+  notation, no slurs, no dynamics/articulations/tempo, single `<dot/>` for double-dotted notes, a
+  grand staff as two unrelated instruments, unescaped text, and `<accidental>` in the wrong DTD
+  position. All fixed; `<note>` children now follow the DTD order exactly.
+- **Grand staff merges to one instrument** in every format (`instrumentGroups`), so a piano is one
+  `<score-part>` with `<staves>2</staves>` and one MIDI track — shared by MusicXML and MIDI.
+- **MIDI** is a thin adapter over `buildSoundingSchedule`, so exports match playback exactly. GM
+  programs added to `INSTRUMENT_DB` as `midiProgram`.
+- **Page size** (`fit` / US Letter / A4). A pinned size overrides the `ResizeObserver` width, so
+  page mode is now WYSIWYG and a print is reproducible at any window size.
+- **PDF via print CSS** — `@media print` in `index.css`, `@page` injected at print time (it cannot
+  be scoped by selector). `data-print-hide` on toolbar, sidebar, footer, AI panel, review bar,
+  playhead, Measures button, the empty-track hint and the measure-completeness tint.
+- **UI**: `FileMenu.tsx` (Open/Save/Export/Print, self-contained so the toolbar's props didn't grow)
+  and `ExportDialog.tsx`. Shortcuts ⌘S / ⌘E / ⌘P in the existing keydown handler, via refs.
+- **`LOAD_SCORE`** action — opening a `.aria` file goes through normal history, so it is undoable.
+
+## Verification
+
+216 tests pass (18 files; 37 new across serializer/midi/mxl/native). Driven end-to-end in Chromium:
+placed notes → File menu → Save → exported MusicXML/MIDI/MXL through the real dialog → reloaded the
+page → reopened the `.aria` file and confirmed the same 92 glyph paths came back. Print media check:
+0 chrome elements visible, white sheets at 720px (Letter less margins), `break-inside: avoid`, PDF
+generated, no console errors. Exported files validated outside the app: MusicXML parses as
+`score-partwise` 3.1 with `chromatic -2` and written key of 2 sharps; MIDI is type-1 at 480ppq;
+`.mxl` is a valid zip with `mimetype` stored first.
+
+## Known limits / follow-ups
+
+- **Not yet opened in MuseScore.** The unit tests assert structure and the XML parses, but the real
+  acceptance test is a round-trip through MuseScore/Sibelius. Do this before calling it shipped.
+- Ottava brackets export as `<words>8va</words>`, NOT `<octave-shift>`: the model stores sounding
+  pitch and treats the bracket as decoration, so a real octave-shift would transpose twice on import.
+- Repeat endings (`ending1`/`ending2`) are skipped — they need barline structure the model lacks.
+- Glissando and trill extensions are skipped: they attach to two specific noteheads and belong on
+  `<notations>`. Worth adding, since `LineAnnotation` already carries `endEventId`/`endPitchId`.
+- Hairpins open at the start of their anchored measure and close at its end — a `LineAnnotation`
+  stores pixel offsets, which carry no rhythmic position to map onto.
+- `Duration` stops at `sixteenth`, so no 32nds/64ths can round-trip.
+- The MusicXML *importer* (`parser.ts`) is still the old one and remains unused and lossy (drops
+  ties and annotations). Only `.aria` round-trips losslessly.
+- If `afterprint` never fires, page mode and the paper size stay as printing left them.
+- Faint gray lines above/below each staff appear in the PDF. Pre-existing screen rendering (visible
+  on screen too), not caused by the print stylesheet — worth a look separately.
+- No audio (WAV/MP3) or PNG/SVG export; both were explicitly out of scope.
+
+## Follow-up: "MIDI won't open in QuickTime / Apple Music" (2026-09-05)
+
+**Not an export bug.** QuickTime Player and Apple Music on current macOS declare ZERO MIDI content
+types (`CFBundleDocumentTypes` in both Info.plists) — neither app can open any `.mid` file, from any
+source. QuickTime's "invalid format" and Music's silence are expected.
+
+The exported file was verified independently of `@tonejs/midi`:
+- `file(1)` → "Standard MIDI data (format 1) using 2 tracks at 1/480"
+- Hand-parsed chunk-by-chunk: header length 6, both `MTrk` lengths exact, both tracks end with
+  `FF 2F 00`, zero trailing bytes.
+- macOS's own `AVMIDIPlayer` loads it AND plays it through the built-in synth — duration 6.600s,
+  which matches the score exactly (11 quarter notes at 100bpm).
+
+To actually hear a `.mid` on macOS: MuseScore, GarageBand/Logic, VLC, or a DAW. Apple's consumer
+media apps are not an option.
+
+**One real bug found while investigating and fixed:** `downloadFile` passed `data.buffer` to the
+`Blob` constructor. A `Uint8Array` may be a VIEW onto a larger buffer, in which case `.buffer`
+carries the surrounding bytes too and the downloaded file is corrupt. It happened to work because
+`midi.toArray()` currently returns a full-buffer array — an implementation detail we were relying
+on. Now slices to the view's own range. `src/lib/export/download.test.ts` covers it (the slice test
+fails against the old implementation: 8 bytes written instead of 4).
+
+Also added `midi.test.ts` "raw file structure" tests that validate the SMF WITHOUT `@tonejs/midi`,
+since re-parsing with the library that wrote the file would round-trip a bad file cleanly.
+
+
+---
+
+## Fix: edit cursor stuck on the staff after passing through the playback lane
+
+**Repro (reported):** place a note near the top of the staff, move up into the blank space above
+it, brush the playback cursor's indicator, then keep moving up and out. The purple edit cursor
+stays parked on the staff, and the staff keeps claiming arrow keys / paste, while the pointer is
+somewhere else entirely.
+
+**Cause:** `StaffCanvas` / `GrandStaffCanvas` ended a hover session only from the staff card's own
+`onMouseLeave`. The playback comet's lane hit strip (`PlaybackComet`, solo-staff branch) is a
+`position: fixed`, `pointer-events: auto` overlay that runs from the instrument-name row down to
+just above the staff's guide lines — i.e. it floats over the card's own top padding, and it only
+exists once the score has sounding content (hence "while the note still exists"). The pointer
+therefore leaves the card *through* an overlay whose geometry is rewritten every animation frame,
+and a boundary event that never lands (overlay repositioned, shown or hidden between mouse events)
+leaves `hoverInfo` / `mouseInStaffRef` frozen with nothing to clear them.
+
+**Fix:** extracted the leave cleanup into `leaveStaff()` (same body as before, now shared) and
+added a window-level `mousemove` fallback in both canvases: while a hover session is live, any
+mousemove whose target is not inside this staff card ends the session. Geometry decides, instead of
+trusting a synthetic boundary event that an overlay can eat. Skipped in `readOnly` (review) mode,
+matching the existing handlers.
+
+**Verified:** `tsc -b` clean, `pnpm build` clean, `pnpm test` 224/224. The hover path itself is not
+covered by tests (no component-render harness in this repo) — not exercised in a browser.
+
+**Noticed, not fixed (out of scope):** `PlaybackComet`'s `tick` early-returns (`root.style.opacity
+= '0'`) when there is no visual or the playhead is off the page, but the lane hit strips keep their
+last geometry and stay `pointer-events: auto` — an invisible strip can linger over the score.
+
+### Follow-up: parked playback lanes no longer swallow clicks
+
+The three early exits in `PlaybackComet`'s frame loop only faded the overlay (`root.style.opacity =
+'0'`) and returned. Opacity zero still hit-tests, and the early return skipped the reposition — so
+each lane's `pointer-events: auto` strip stayed live, frozen at the screen coordinates it last held
+(they are `position: fixed`, re-placed every frame). Scroll, re-page or open the sidebar after that
+and the strip becomes an invisible band across the staff that eats note-entry clicks.
+
+Replaced all three with a `park()` helper: fades the root, sets `display: none` on every lane
+element (which also hides the `grab` target inside `wrap`), and clears the `hovering`/`hoverHit`
+flags. No un-parking needed — the main path already assigns `display` to all five lane elements
+every frame, so lanes return the moment there is a comet to draw. Drags are unaffected: they run on
+window-level mousemove/mouseup, not on the strip.
+
+**Verified:** `tsc -b`, `pnpm build`, `pnpm test` (230/230), eslint clean on the file.
+
+# Audio export — WAV ✅ DONE
+
+Added because MIDI is unplayable on stock macOS (see the follow-up above): QuickTime and Music
+declare no MIDI types, so there was no way to HEAR an export without installing MuseScore or a DAW.
+Both apps do declare WAV (`public.audio`, `com.microsoft.waveform-audio`), so this closes that gap.
+
+## Design
+
+- **Offline render, not a real-time recording.** `Tone.Offline` into an `OfflineAudioContext`; a
+  10-second render takes ~1s once samples are cached.
+- **Shares the performance layer with playback.** Extracted `performHead()` into
+  `src/lib/audio/performance.ts` (velocity from part volume × dynamic × accent; staccato ×0.5,
+  fermata ×1.8) and refactored `buildAndPlayScore` to use it, so a WAV cannot drift from what the
+  Play button sounds. Pitch/timing already came from `buildSoundingSchedule`.
+- **Samplers are rebuilt, not borrowed.** A Tone node belongs to its context, and `loadSoundFont`'s
+  cache lives on the online one. The raw MusyngKite mp3s are fetched once (module-level cache,
+  keyed by URL, so a second export is instant) and decoded by the offline context so sample rates
+  match. `SAMPLE_URLS` and a new `sampleBaseUrl()` are exported from `soundfonts.ts` so exactly the
+  samples playback uses are fetched.
+- **Peak-normalized to -1 dBFS.** The raw render peaks near -20 dBFS, which sounds broken next to
+  any other audio. One gain factor across all channels and the whole file, so relative dynamics and
+  the stereo image are untouched — verified: per-second peaks stayed proportionally identical.
+- 16-bit PCM stereo 44.1kHz, 3s release tail so final notes decay instead of being clipped.
+
+## Registry change
+
+`ExportFormat.build` may now be async and may return `null` ("nothing to write"). `exportScore` is
+async and throws a readable message for an empty score. The dialog shows a live progress line
+("Loading instruments… 46%" → "Rendering audio…") and disables its controls while busy.
+
+## Verification
+
+235 tests pass. `wavEncode.ts` is pure (plain `Float32Array`s, no Web Audio types) so the header,
+size fields, interleaving, clamping and normalization are unit-tested in node. Driven end-to-end in
+Chromium: exported through the real dialog in 1.1s with progress, no console errors. The output was
+checked outside the app — `file(1)` says "RIFF … WAVE audio, Microsoft PCM, 16 bit, stereo 44100
+Hz"; macOS `afinfo` reads 2ch/44100/Int16/10.2s; `afconvert` decodes it; measured peak is exactly
+-1.0 dBFS with audio present between 2s and 7s. Empty score shows "There is nothing to export yet"
+instead of saving silence.
+
+## Limits
+
+- MP3 is not offered — it would need an encoder dependency (lamejs). WAV is uncompressed, so a long
+  orchestral score is large (~10MB/minute stereo).
+- Sample fetching is sequential to avoid CDN throttling and to make progress meaningful; the first
+  export of a given instrument is the slow one, afterwards it is cached for the session.
+- Rendering is not cancellable from the UI (the `signal` option exists in `renderScoreToWav` but no
+  Cancel button is wired to it).
+

@@ -37,6 +37,15 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, input_schema: { type: 'object', additionalProperties: false, properties, required } as Anthropic.Messages.Tool.InputSchema }
 }
 
+/** Tool names that mutate the score (go through the approve gate). Everything else is read-only. */
+export const EDIT_TOOLS = new Set([
+  'placeNote', 'placeRest', 'replaceWithRest', 'addChordNote', 'removeChordNote', 'deleteEvent',
+  'setEventVoice', 'clearVoice', 'addSlurOrTie', 'removeTie', 'setArticulation', 'addMarking',
+  'createTuplet', 'removeTuplet', 'placeTupletNote', 'addMeasures', 'insertMeasures', 'removeMeasures',
+  'setTimeSig', 'setKeySig', 'setTempo', 'setTitle', 'addPart', 'addPianoPart', 'setPartInstrument',
+  'removePart',
+])
+
 export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   // ── entry ──
   tool('placeNote', "Place a note. Same duration as a near note chords; different duration inserts after; near a rest replaces it; append adds at the end. pitch is in the part's displayed space by default (written for a part shown transposed, i.e. displayPitch:'written'); pass pitchSpace to override.",
@@ -110,11 +119,7 @@ export const AI_TOOLS: Anthropic.Messages.Tool[] = [
   tool('checkVoiceLeading', 'Detect parallel fifths/octaves, large leaps, and out-of-key notes. CONCERT (sounding) pitch.', { fromMeasure: { type: 'integer' }, toMeasure: { type: 'integer' } }, []),
 ]
 
-/** Tool names that mutate the score (go through the approve gate). Everything else is read-only. */
-export const EDIT_TOOLS = new Set([
-  'placeNote', 'placeRest', 'replaceWithRest', 'addChordNote', 'removeChordNote', 'deleteEvent',
-  'setEventVoice', 'clearVoice', 'addSlurOrTie', 'removeTie', 'setArticulation', 'addMarking',
-  'createTuplet', 'removeTuplet', 'placeTupletNote', 'addMeasures', 'insertMeasures', 'removeMeasures',
-  'setTimeSig', 'setKeySig', 'setTempo', 'setTitle', 'addPart', 'addPianoPart', 'setPartInstrument',
-  'removePart',
-])
+/** Respond mode's tool set: everything that CANNOT change the score — the plain reads, the analysis
+ *  "ears", and askUser (asking a question is not an edit). Derived from EDIT_TOOLS rather than
+ *  hand-listed, so a new editing tool can never quietly leak into the read-only mode. */
+export const READ_ONLY_TOOLS: Anthropic.Messages.Tool[] = AI_TOOLS.filter(t => !EDIT_TOOLS.has(t.name))

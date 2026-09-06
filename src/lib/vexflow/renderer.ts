@@ -20,6 +20,7 @@ import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, Glyph
 import { measureCapacity, measureCapacityR, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeatsR, displayTupletRatio } from '../beats'
 import { type Rational, r as rat, add as radd, key as rkey } from '../rational'
 import { newPitchId } from '../pitch'
+import { samePitch } from '../ties'
 import { computeCurvePlacement } from './curvePlacement'
 import { buildColumns, minWidthOf, columnIndex, type ColumnExtent, type MeasureColumns } from './columns'
 
@@ -52,9 +53,6 @@ MetricsDefaults.Accidental.noteheadAccidentalPadding = 12
 MetricsDefaults.Accidental.accidentalSpacing = 7
 MetricsDefaults.Accidental.leftPadding = 6
 
-function samePitch(a: Pitch, b: Pitch): boolean {
-  return a.step === b.step && a.octave === b.octave && a.accidental === b.accidental
-}
 
 // A slur between two different pitches anchored exactly at each notehead reads too
 // steep. Ease both endpoints toward their shared midline so the lower end starts a

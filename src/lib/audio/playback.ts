@@ -2,6 +2,7 @@ import * as Tone from 'tone'
 import type { Score } from '../../types/score'
 import { loadSoundFont } from './soundfonts'
 import { buildSoundingSchedule } from '../playback/schedule'
+import { performHead } from './performance'
 
 // Samplers from the current playthrough, kept so pause/stop can silence any
 // notes still ringing (their envelopes live on the audio clock, not the transport).
@@ -43,18 +44,13 @@ export async function buildAndPlayScore(score: Score, onStop?: () => void, selec
   for (const head of heads) {
     const sampler = samplerByPart.get(head.partId)
     if (!sampler) continue
-    // Per-part playback volume × the marked dynamic × an accent boost = note velocity (0–1).
-    // Applied per trigger rather than on the sampler, since loadSoundFont caches one sampler per
-    // instrument — two parts on the same instrument would otherwise cross-contaminate.
-    const partVol = Math.max(0, Math.min(1, partVolumes?.[head.partId] ?? 1))
-    const accent = head.articulations.includes('accent') || head.articulations.includes('marcato') ? 1.25 : 1
-    const velocity = Math.max(0, Math.min(1, partVol * head.dynamic * accent))
-    // Articulation shaping: staccato/spiccato clip the note short, a fermata holds it longer.
-    let durMul = 1
-    if (head.articulations.includes('staccato') || head.articulations.includes('spiccato')) durMul = 0.5
-    if (head.articulations.includes('fermata')) durMul = 1.8
+    // Velocity and articulation shaping are shared with the offline WAV renderer, so an exported
+    // file sounds like what the Play button produces. Applied per trigger rather than on the
+    // sampler, since loadSoundFont caches one sampler per instrument — two parts on the same
+    // instrument would otherwise cross-contaminate.
+    const { velocity, durationSec } = performHead(head, partVolumes?.[head.partId] ?? 1)
     // Schedule on the transport (not via `+time`) so pause/resume halt and continue in lock-step.
-    transport.schedule(t => sampler.triggerAttackRelease(head.noteName, head.durSec * durMul, t, velocity), head.startSec)
+    transport.schedule(t => sampler.triggerAttackRelease(head.noteName, durationSec, t, velocity), head.startSec)
   }
 
   // Absolute (not `+endSec`) so the end still lands in the right place after starting at an offset

@@ -191,6 +191,10 @@ function sortPitches(pitches: Pitch[]): Pitch[] {
 export function scoreReducer(score: Score, action: ScoreAction): Score {
   return produce(score, draft => {
     switch (action.type) {
+      // Replace the whole document. Returning from an immer recipe swaps the state wholesale;
+      // the draft is deliberately untouched here.
+      case 'LOAD_SCORE':
+        return action.score
       case 'ADD_NOTE': {
         const measure = draft.parts
           .find(p => p.id === action.partId)

@@ -113,3 +113,11 @@ export function deleteSelectedPitches(
   }
   return out
 }
+
+// Selection sets are rebuilt from scratch on every contribution, so identity is never a
+// useful signal. Compare by content before storing one in state.
+export function sameSelection(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const k of a) if (!b.has(k)) return false
+  return true
+}

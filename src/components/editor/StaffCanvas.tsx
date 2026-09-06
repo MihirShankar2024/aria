@@ -123,6 +123,9 @@ interface StaffCanvasProps {
   selectionDrag?: SelectionDrag | null
   onSelectDragStart?: (clientX: number, clientY: number) => void
   onSelectContribute?: (sourceId: string, keys: Set<string>) => void
+  /** Identity of this canvas inside the rubber band's contribution map. Page mode renders one
+   *  canvas per system for the SAME part, so `partId` alone would make them clobber each other. */
+  selectionSourceId?: string
   // Commit a drag-move of the selection across all tracks (handled by ScoreEditor).
   onMoveSelectionSteps?: (deltaSteps: number, keys: string[]) => void
   // Live drag-move preview, broadcast from the grabbed canvas so every track previews together.
@@ -223,6 +226,7 @@ export function StaffCanvas({
   selectionDrag,
   onSelectDragStart,
   onSelectContribute,
+  selectionSourceId,
   onMoveSelectionSteps,
   moveDragKeys,
   moveDragSteps,
@@ -970,8 +974,9 @@ export function StaffCanvas({
     // readOnly clones must never contribute — contributions are keyed by partId and a clone
     // would collide with (and clobber) the original's hits.
     if (readOnly || !isSelectMode || !onSelectContribute || !selectionDrag) return
+    const contribId = selectionSourceId ?? partId
     if (!layout || !containerRef.current) {
-      onSelectContribute(partId, new Set())
+      onSelectContribute(contribId, new Set())
       return
     }
     const rect = containerRef.current.getBoundingClientRect()
@@ -991,8 +996,8 @@ export function StaffCanvas({
         if (hx >= minX && hx <= maxX && y >= minY && y <= maxY) ids.add(selKey(n.id, i))
       })
     }
-    onSelectContribute(partId, ids)
-  }, [selectionDrag, isSelectMode, layout, partId, onSelectContribute, readOnly])
+    onSelectContribute(contribId, ids)
+  }, [selectionDrag, isSelectMode, layout, partId, selectionSourceId, onSelectContribute, readOnly])
 
   // Snapped vertical staff-position delta (each line/space = one step), down = positive.
   const snapDeltaSteps = (y: number, startY: number) =>
@@ -1397,6 +1402,40 @@ export function StaffCanvas({
   const pasteRef = useRef(pasteFromClipboard)
   pasteRef.current = pasteFromClipboard
 
+  // Ending a hover session: the pointer is no longer over this staff, so drop the edit cursor
+  // and close out anything it was in the middle of.
+  const leaveStaff = () => {
+    mouseInStaffRef.current = false
+    setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
+    if (glyphEdit) setGlyphEdit(null)
+    if (!insertSession) setInsertHover(null)
+    endErase()
+    if (broomingRef.current) commitBroom()
+    if (moveDrag) { commitMove(moveDrag); setMoveDrag(null) }
+  }
+  const leaveStaffRef = useRef(leaveStaff)
+  leaveStaffRef.current = leaveStaff
+
+  // Safety net for the card's own mouseLeave. Overlays float on top of the staff — the playback
+  // cursor's lane strip sits just above it and dips into the card's top padding — so the pointer
+  // can pass out of the card through one of them, and a boundary event is missed entirely when
+  // such an overlay is repositioned, shown or hidden under the pointer between mouse events. The
+  // edit cursor then stays frozen on the staff (and the staff keeps claiming the keyboard) while
+  // the mouse is elsewhere. Geometry decides instead: any mousemove whose target is outside this
+  // card ends the session, whatever boundary events the card did or didn't hear.
+  useEffect(() => {
+    if (readOnly) return
+    const onMove = (e: MouseEvent) => {
+      if (!mouseInStaffRef.current) return
+      const card = scrollRef.current
+      const target = e.target as Node | null
+      if (card && target && card.contains(target)) return
+      leaveStaffRef.current()
+    }
+    window.addEventListener('mousemove', onMove)
+    return () => window.removeEventListener('mousemove', onMove)
+  }, [readOnly])
+
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (measures.length === 0) return
     // A glyph-handle drag just finished — swallow the synthesized click so it doesn't place.
@@ -1505,6 +1544,7 @@ export function StaffCanvas({
     return (
       <div
         key={measure.id}
+        data-print-hide
         className="absolute pointer-events-none"
         style={{
           left: g.x,
@@ -1586,15 +1626,7 @@ export function StaffCanvas({
       onMouseUp={readOnly ? undefined : handleMouseUp}
       onMouseMove={readOnly ? undefined : handleMouseMove}
       onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
-      onMouseLeave={readOnly ? undefined : () => {
-        mouseInStaffRef.current = false
-        setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
-        if (glyphEdit) setGlyphEdit(null)
-        if (!insertSession) setInsertHover(null)
-        endErase()
-        if (broomingRef.current) commitBroom()
-        if (moveDrag) { commitMove(moveDrag); setMoveDrag(null) }
-      }}
+      onMouseLeave={readOnly ? undefined : leaveStaff}
     >
       <div className="relative inline-block">
         <div ref={containerRef} />
@@ -1997,6 +2029,7 @@ export function StaffCanvas({
           right of the staff lines. Anchored to the card's right edge. */}
       {isEmptyTrack && layout && (
         <div
+          data-print-hide
           className="empty-track-hint absolute pointer-events-none select-none flex flex-col items-end gap-2.5 text-right"
           style={{
             right: 32,

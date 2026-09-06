@@ -1,4 +1,13 @@
-import type { Measure, Note, Tie } from '../types/score'
+import type { Measure, Note, Pitch, Tie } from '../types/score'
+
+/**
+ * Two noteheads are the SAME pitch — the test that separates a tie from a slur. `Tie` is one
+ * storage type for both; a span whose endpoints share a pitch is a tie (sustained), otherwise it is
+ * a slur (legato). The renderer and the MusicXML exporter must agree on this, so they share it.
+ */
+export function samePitch(a: Pitch, b: Pitch): boolean {
+  return a.step === b.step && a.octave === b.octave && a.accidental === b.accidental
+}
 
 /**
  * Build a single tie/slur between two specific noteheads.

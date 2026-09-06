@@ -12,7 +12,7 @@ const statusCache = new Map<string, SoundFontStatus>()
 // tones. Sampling every ~3 semitones across octaves 1–7 keeps the shift (and
 // thus the audible decay) near-uniform, so chord tones release together.
 // MusyngKite ships the full A0–C8 range for every instrument, so these all exist.
-const SAMPLE_URLS: Record<string, string> = (() => {
+export const SAMPLE_URLS: Record<string, string> = (() => {
   const anchors: [string, string][] = [['C', 'C'], ['D#', 'Eb'], ['F#', 'Gb'], ['A', 'A']]
   const urls: Record<string, string> = {}
   for (let octave = 1; octave <= 7; octave++) {
@@ -56,4 +56,14 @@ export async function loadSoundFont(instrumentKey: string): Promise<Tone.Sampler
 
 export function getSoundFontStatus(instrumentKey: string): SoundFontStatus {
   return statusCache.get(instrumentKey) ?? 'unloaded'
+}
+
+/**
+ * Directory the instrument's sample files live in. Derived from the known-good soundfont URL
+ * (".../acoustic_grand_piano-mp3.js" → ".../acoustic_grand_piano-mp3/") rather than from the
+ * instrument key, which produces wrong folders (piano → "piano-mp3"). Shared with the offline
+ * WAV renderer so it fetches exactly the samples playback uses.
+ */
+export function sampleBaseUrl(instrumentKey: string): string {
+  return getInstrument(instrumentKey).soundfontUrl.replace(/\.js$/, '/')
 }

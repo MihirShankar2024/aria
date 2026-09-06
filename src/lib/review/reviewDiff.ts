@@ -55,6 +55,14 @@ export function computeTrackReviewPlan(live: Score, preview: Score): ReviewEntry
   const previewGroups = groupParts(preview.parts)
   const liveByKey = new Map(liveGroups.map(g => [groupKey(g), g]))
   const previewKeys = new Set(previewGroups.map(groupKey))
+  // Score-level signature changes live on the Score, not on any part, so `groupJson` can't see them
+  // — yet they re-engrave EVERY staff. Treat them as modifying every surviving track so a
+  // "transpose to D major" review still shows original-vs-AI clones, not just a ReviewBar chip.
+  const globalsRestaff =
+    live.globalKeySig.fifths !== preview.globalKeySig.fifths ||
+    live.globalKeySig.mode !== preview.globalKeySig.mode ||
+    live.globalTimeSig.beats !== preview.globalTimeSig.beats ||
+    live.globalTimeSig.beatType !== preview.globalTimeSig.beatType
 
   // Preview order drives the layout (AI insertions/reorders show where intended); removed groups are
   // spliced back in after their nearest preceding still-present live neighbor.
@@ -62,7 +70,7 @@ export function computeTrackReviewPlan(live: Score, preview: Score): ReviewEntry
   for (const pg of previewGroups) {
     const lg = liveByKey.get(groupKey(pg))
     if (!lg) entries.push({ kind: 'added', group: pg })
-    else if (groupJson(lg) !== groupJson(pg)) entries.push({ kind: 'modified', original: lg, clone: pg })
+    else if (globalsRestaff || groupJson(lg) !== groupJson(pg)) entries.push({ kind: 'modified', original: lg, clone: pg })
     else entries.push({ kind: 'unchanged', group: lg })
   }
   let anchor = -1   // index in `entries` after which the next removed group belongs

@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Sparkles, ArrowUp, X, Loader2, RotateCcw, Square, Brain } from 'lucide-react'
+import { Sparkles, ArrowUp, X, Loader2, RotateCcw, Square, Brain, Pencil, MessageCircle } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { QuestionBox } from './QuestionBox'
-import type { UiTurn } from '../../hooks/useAiAgent'
+import type { UiTurn, AiMode } from '../../hooks/useAiAgent'
 
 export interface AiPromptBoxProps {
   turns: UiTurn[]
-  onSubmit: (prompt: string, deep: boolean) => void | Promise<void>
+  onSubmit: (prompt: string, deep: boolean, mode: AiMode) => void | Promise<void>
   pending?: boolean
   error?: string | null
   onAnswer?: (answer: string) => void
@@ -46,6 +46,8 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer,
   const [value, setValue] = useState('')
   // Deep mode: force Opus + reasoning for composition/analysis. Off by default (auto-routes).
   const [deep, setDeep] = useState(false)
+  // Edit (default) stages score changes for approval; Respond reads the score and answers only.
+  const [mode, setMode] = useState<AiMode>('edit')
   const taRef = useRef<HTMLTextAreaElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -68,7 +70,7 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer,
     const prompt = value.trim()
     if (!prompt || pending) return
     setValue('')
-    await onSubmit(prompt, deep)
+    await onSubmit(prompt, deep, mode)
   }
 
   // Opaque dark-violet surface — readable over white staves behind it.
@@ -106,7 +108,9 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer,
             <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto px-3 py-3">
               {turns.length === 0 && (
                 <div className="mt-6 text-center text-[12.5px] text-white/35">
-                  Describe a change — e.g. “add a C major chord in bar 1”.
+                  {mode === 'respond'
+                    ? 'Ask about the score — e.g. “what key is bar 12 in?”.'
+                    : 'Describe a change — e.g. “add a C major chord in bar 1”.'}
                 </div>
               )}
               {turns.map(t => t.role === 'user' ? (
@@ -161,18 +165,28 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer,
                     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
                   }}
                   rows={1}
-                  placeholder={hasOpenQuestion ? 'Answer above, or type…' : 'Describe a change…'}
+                  placeholder={hasOpenQuestion ? 'Answer above, or type…' : mode === 'respond' ? 'Ask about the score…' : 'Describe a change…'}
                   className="block w-full resize-none bg-transparent px-3 py-2 text-[13px] text-white placeholder:text-white/30 outline-none"
                 />
                 <div className="flex items-center justify-between px-2 pb-1.5">
-                  <button
-                    onClick={() => setDeep(d => !d)}
-                    title="Deep mode — Opus + reasoning (slower; for composition & analysis). Off = auto."
-                    className={cn('flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition',
-                      deep ? 'bg-violet-500/25 text-violet-200' : 'text-white/30 hover:text-white/55')}
-                  >
-                    <Brain className="h-3 w-3" /> {deep ? 'Deep' : 'Auto'}
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => setMode(m => (m === 'edit' ? 'respond' : 'edit'))}
+                      title="Edit — Aria changes the score (staged for your approval). Respond — Aria reads the score and answers, without editing."
+                      className={cn('flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition',
+                        mode === 'respond' ? 'bg-violet-500/25 text-violet-200' : 'text-white/30 hover:text-white/55')}
+                    >
+                      {mode === 'respond' ? <MessageCircle className="h-3 w-3" /> : <Pencil className="h-3 w-3" />} {mode === 'respond' ? 'Respond' : 'Edit'}
+                    </button>
+                    <button
+                      onClick={() => setDeep(d => !d)}
+                      title="Deep mode — Opus + reasoning (slower; for composition & analysis). Off = auto."
+                      className={cn('flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition',
+                        deep ? 'bg-violet-500/25 text-violet-200' : 'text-white/30 hover:text-white/55')}
+                    >
+                      <Brain className="h-3 w-3" /> {deep ? 'Deep' : 'Auto'}
+                    </button>
+                  </div>
                   <button
                     onClick={submit}
                     disabled={!value.trim() || pending}

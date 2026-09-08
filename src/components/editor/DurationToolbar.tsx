@@ -173,7 +173,7 @@ export function DurationToolbar({
         <div className="w-px h-5 bg-white/15" />
 
         {/* Rest mode — its own thing */}
-        <DockTip name="Rest" desc="Place rests instead of notes." keys="Space">
+        <DockTip name="Rest" desc="Place rests instead of notes." keys="R">
           <Toggle pressed={isRest} onPressedChange={onRestChange} className={TOGGLE_ITEM_CLASS + ' font-serif'}>𝄽</Toggle>
         </DockTip>
 

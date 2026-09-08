@@ -363,7 +363,11 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
       // Where the elapsed trail begins on screen, clamped into the card so the band never
       // spills left of the staff even after the music has scrolled far past the start.
       const startScreenX = Math.max(pRect.left, origin.left + v.startX - origin.scrollLeft)
-      if (screenX < pRect.left - 4 || screenX > pRect.right + 4) { park(); return }
+      // The comet itself is only drawn while its position is inside the visible bounds — but the
+      // lanes are NOT parked when it scrolls out of view. Their strips stay live so the channel can
+      // still be clicked to seek the cursor back into sight; those lanes simply render as the dull
+      // ghost rail, exactly like a lane on a page the playhead is not on.
+      const cometOn = screenX >= pRect.left - 4 && screenX <= pRect.right + 4
 
       const { laneGeom, lineSpans } = geometryOf(origin.page ?? main)
       // Every OTHER page still gets its lane strips, so clicking a channel on a page the playhead
@@ -380,7 +384,7 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
 
       // Clip to the scrolling viewport so nothing bleeds over the toolbar.
       const visLanes: LaneBox[] = [
-        ...laneGeom.map(l => ({ ...l, left: pRect.left, width: pRect.width, active: true })),
+        ...laneGeom.map(l => ({ ...l, left: pRect.left, width: pRect.width, active: cometOn })),
         ...inactiveLanes,
       ]
         .filter(l => l.y >= mRect.top + 4 && l.y <= mRect.bottom - 4)
@@ -392,7 +396,8 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
           hitTop: Math.max(l.hitTop, mRect.top + 4),
           hitBottom: Math.min(l.hitBottom, mRect.bottom - 4),
         }))
-      const visLines = lineSpans
+      // The tracking lines mark the comet's x inside each staff, so they go with it off screen.
+      const visLines = (cometOn ? lineSpans : [])
         .map(s => ({ top: Math.max(s.top, mRect.top + 4), bottom: Math.min(s.bottom, mRect.bottom - 4) }))
         .filter(s => s.bottom - s.top > 1)
       root.style.opacity = visLanes.length || visLines.length ? '1' : '0'

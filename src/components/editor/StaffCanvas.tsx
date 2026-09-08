@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { renderStaff, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
 import { staffYToPitch, staffStepToY, noteHasPitchAtStaffY, STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
-import { measureBeatCount, measureCapacity, isMeasureFull, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
+import { measureBeatCount, isMeasureFull, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
 import type { TupletSpec } from './PolyrhythmPicker'
 import { getClipboard, cloneWithFreshIds } from './clipboard'
+import { planPaste } from '../../lib/editing/paste'
 import { InsertStaff } from './InsertStaff'
 import type { ScrollSync } from '../../hooks/useScrollSync'
 import { slurHandlePoints, slurArcPath, hitSlurHandle, slurEditPatch, SLUR_HANDLE_R, type SlurEdit } from './slurEditing'
@@ -137,6 +138,7 @@ interface StaffCanvasProps {
   onFillComplete?: () => void
   onInsertComplete?: () => void
   onPlaceFailed?: () => void
+  onPasteFailed?: () => void
   /** Reports the keyboard cursor (insertion point) as a semantic location, for the AI's "act here". */
   onCursorChange?: (cursor: { partId: string; measureNumber: number; eventId?: string } | null) => void
   onRestsCommitted?: (pending: PendingRest[]) => void
@@ -236,6 +238,7 @@ export function StaffCanvas({
   onFillComplete,
   onInsertComplete,
   onPlaceFailed,
+  onPasteFailed,
   onCursorChange,
 }: StaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -1372,9 +1375,9 @@ export function StaffCanvas({
     failTimerRef.current = window.setTimeout(() => setFailMeasure(null), 450)
   }
 
-  // Paste the clipboard at the current cursor (keyboard cursor, else mouse hover),
-  // inserting before the cursor note — the "insert button" semantics. Rejected (with a
-  // red flash) when the pasted events would push a voice past the measure's capacity.
+  // Paste the clipboard at the current cursor (keyboard cursor, else mouse hover). The
+  // clipboard flows into the free space from there on, crossing barlines and splitting into
+  // tied fragments as needed; rejected (red flash) only when that free run is too short.
   const pasteFromClipboard = () => {
     const clip = getClipboard()
     if (clip.length === 0 || !layout) return
@@ -1382,22 +1385,15 @@ export function StaffCanvas({
     const cursorX = kc?.x ?? hoverInfoRef.current?.x
     if (cursorX == null) return
     const mIdx = kc?.measureIndex ?? getMeasureIndexAtX(cursorX)
-    const measure = measures[mIdx]
-    if (!measure) return
-    const ts = effectiveTimeSigAt(measures, mIdx, timeSig)
-    const events = cloneWithFreshIds(clip)
-    // Per-voice capacity guard: each voice the paste touches must still fit.
-    for (const v of [1, 2] as VoiceNumber[]) {
-      const add = events.filter(ev => ev.voice === v).reduce((s, ev) => s + noteBeatDuration(ev), 0)
-      if (add > 0 && measureBeatCount(measure, v) + add > measureCapacity(ts) + 0.001) {
-        flashFailMeasure(mIdx)
-        onPlaceFailed?.()
-        return
-      }
+    if (!measures[mIdx]) return
+    const plan = planPaste({ partId, measures, startIndex: mIdx, events: cloneWithFreshIds(clip), globalTimeSig: timeSig })
+    if (!plan.ok) {
+      flashFailMeasure(mIdx)
+      onPasteFailed?.()
+      return
     }
-    const gapIndex = gapAtX(mIdx, cursorX)?.gapIndex ?? measure.notes.length
     pendingCenterRef.current = mIdx
-    dispatch({ type: 'INSERT_EVENTS', partId, measureId: measure.id, index: gapIndex, events })
+    for (const a of plan.actions) dispatch(a)
   }
   const pasteRef = useRef(pasteFromClipboard)
   pasteRef.current = pasteFromClipboard

@@ -10,9 +10,10 @@ import {
   GRAND_STAFF_HEIGHT,
 } from '../../lib/vexflow/renderer'
 import { staffYToPitch, staffStepToY, noteHasPitchAtStaffY, whichGrandStaffStave, STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
-import { measureBeatCount, measureCapacity, isMeasureFull, noteCanFit, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
+import { measureBeatCount, isMeasureFull, noteCanFit, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
 import type { TupletSpec } from './PolyrhythmPicker'
 import { getClipboard, cloneWithFreshIds } from './clipboard'
+import { planPaste } from '../../lib/editing/paste'
 import { buildTie } from '../../lib/ties'
 import { InsertStaff } from './InsertStaff'
 import type { ScrollSync } from '../../hooks/useScrollSync'
@@ -160,6 +161,7 @@ interface GrandStaffCanvasProps {
   onFillComplete?: () => void
   onInsertComplete?: () => void
   onPlaceFailed?: () => void
+  onPasteFailed?: () => void
   onRestsCommitted?: (pending: PendingRest[]) => void
 }
 
@@ -215,6 +217,7 @@ export function GrandStaffCanvas({
   onFillComplete,
   onInsertComplete,
   onPlaceFailed,
+  onPasteFailed,
 }: GrandStaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -1267,8 +1270,9 @@ export function GrandStaffCanvas({
     failTimerRef.current = window.setTimeout(() => setFailFlash(null), 450)
   }
 
-  // Paste the clipboard at the cursor (keyboard cursor, else mouse hover) on its stave,
-  // inserting before the cursor note. Rejected (red flash) when it overflows the bar.
+  // Paste the clipboard at the cursor (keyboard cursor, else mouse hover) on its stave. The
+  // clipboard flows into the free space from there on, crossing barlines and splitting into
+  // tied fragments as needed; rejected (red flash) only when that free run is too short.
   const pasteFromClipboard = () => {
     const clip = getClipboard()
     if (clip.length === 0 || !layout) return
@@ -1278,21 +1282,15 @@ export function GrandStaffCanvas({
     if (cursorX == null) return
     const mIdx = kc?.measureIndex ?? getMeasureIndexAtX(cursorX)
     const part = stave === 'treble' ? treblePart : bassPart
-    const measure = part.measures[mIdx]
-    if (!measure) return
-    const ts = effectiveTimeSigAt(part.measures, mIdx, timeSig)
-    const events = cloneWithFreshIds(clip)
-    for (const v of [1, 2] as VoiceNumber[]) {
-      const add = events.filter(ev => ev.voice === v).reduce((s, ev) => s + noteBeatDuration(ev), 0)
-      if (add > 0 && measureBeatCount(measure, v) + add > measureCapacity(ts) + 0.001) {
-        flashFail(stave, mIdx)
-        onPlaceFailed?.()
-        return
-      }
+    if (!part.measures[mIdx]) return
+    const plan = planPaste({ partId: part.id, measures: part.measures, startIndex: mIdx, events: cloneWithFreshIds(clip), globalTimeSig: timeSig })
+    if (!plan.ok) {
+      flashFail(stave, mIdx)
+      onPasteFailed?.()
+      return
     }
-    const gapIndex = gapAtX(stave, mIdx, cursorX)?.gapIndex ?? measure.notes.length
     pendingCenterRef.current = mIdx
-    dispatch({ type: 'INSERT_EVENTS', partId: part.id, measureId: measure.id, index: gapIndex, events })
+    for (const a of plan.actions) dispatch(a)
   }
   const pasteRef = useRef(pasteFromClipboard)
   pasteRef.current = pasteFromClipboard

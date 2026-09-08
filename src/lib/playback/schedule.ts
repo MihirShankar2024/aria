@@ -43,6 +43,72 @@ export function hasSoundingContent(score: Score): boolean {
   return score.parts.some(p => p.measures.some(m => m.notes.length > 0))
 }
 
+/**
+ * Walk one part's events in written order, handing each one its absolute onset on the barline grid.
+ * The single source of playback timing: the sounding schedule and the cursor's seek domain (which
+ * must reach RESTS, not just notes) both read their times from here, so they can never drift.
+ * Returns the barline-aligned end of the last measure holding any event.
+ */
+function forEachEventOnset(
+  score: Score,
+  part: Score['parts'][number],
+  cb: (event: NoteEvent, startSec: number, durSec: number, measureNumber: number) => void,
+): number {
+  const measureCount = Math.max(0, ...score.parts.map(p => p.measures.length))
+  let absTime = 0
+  let contentEnd = 0
+  for (let mIdx = 0; mIdx < measureCount; mIdx++) {
+    // parts[0]'s overrides drive the barline grid so all parts stay aligned (shared time sig).
+    const timeSig = effectiveTimeSigAt(score.parts[0]?.measures ?? [], mIdx, score.globalTimeSig)
+    const measure = part.measures[mIdx]
+    const measureNum = measure?.number ?? (mIdx + 1)
+    const tempo = effectiveTempo(score, measureNum)
+    const measureDuration = measureCapacity(timeSig) * (60 / tempo)
+    const measureStart = absTime
+    if (measure && measure.notes.length > 0) {
+      contentEnd = measureStart + measureDuration
+      for (const voice of [1, 2] as const) {
+        const voiceNotes = measure.notes.filter(e => e.voice === voice)
+        if (voiceNotes.length === 0) continue
+        let voiceTime = measureStart
+        for (const event of voiceNotes) {
+          const dur = eventDurationSeconds(event, tempo, measure.tuplets)
+          cb(event, voiceTime, dur, measureNum)
+          voiceTime += dur
+        }
+      }
+    }
+    absTime = measureStart + measureDuration
+  }
+  return contentEnd
+}
+
+/** One written event's span on the transport, whether or not it makes a sound. */
+export interface WrittenOnset {
+  startSec: number
+  endSec: number
+}
+
+/**
+ * Every WRITTEN onset in the score — rests included — in time order. This is the cursor's domain:
+ * a piece that opens with a rest still starts at that rest, so the playhead parks (and playback
+ * begins) where the music begins rather than at the first audible attack.
+ *
+ * `includeNoteIds` scopes the result to a selection, matching `buildSoundingSchedule`'s filter but
+ * applying to rests too, so a selection that leads with a rest keeps that rest.
+ */
+export function writtenOnsets(score: Score, opts?: { includeNoteIds?: Set<string> }): WrittenOnset[] {
+  const include = opts?.includeNoteIds
+  const out: WrittenOnset[] = []
+  for (const part of score.parts) {
+    forEachEventOnset(score, part, (event, startSec, durSec) => {
+      if (include && include.size > 0 && !include.has(event.id)) return
+      out.push({ startSec, endSec: startSec + durSec })
+    })
+  }
+  return out.sort((a, b) => a.startSec - b.startSec)
+}
+
 function eventDurationSeconds(event: NoteEvent, tempo: number, tuplets?: Tuplet[]): number {
   return eventBeats(event, tuplets) * (60 / tempo)
 }
@@ -65,7 +131,6 @@ function effectiveTempo(score: Score, measureNumber: number): number {
  */
 export function buildSoundingSchedule(score: Score, opts?: { includeNoteIds?: Set<string> }): SoundingSchedule {
   const includeNoteIds = opts?.includeNoteIds
-  const measureCount = Math.max(0, ...score.parts.map(p => p.measures.length))
   const allHeads: ScheduledHead[] = []
   let totalSec = 0
 
@@ -76,39 +141,17 @@ export function buildSoundingSchedule(score: Score, opts?: { includeNoteIds?: Se
     // Pass 1: lay out each note onset (per voice, barline-aligned) with resolved MIDI.
     interface Onset { noteId: string; pitchId: string; voice: VoiceNumber; midi: number; time: number; duration: number; measureNumber: number; articulations: ArticulationType[]; dynamic: number }
     const onsets: Onset[] = []
-    let absTime = 0
-    let contentEnd = 0
-    for (let mIdx = 0; mIdx < measureCount; mIdx++) {
-      // parts[0]'s overrides drive the barline grid so all parts stay aligned (shared time sig).
-      const timeSig = effectiveTimeSigAt(score.parts[0]?.measures ?? [], mIdx, score.globalTimeSig)
-      const measure = part.measures[mIdx]
-      const measureNum = measure?.number ?? (mIdx + 1)
-      const tempo = effectiveTempo(score, measureNum)
-      const measureDuration = measureCapacity(timeSig) * (60 / tempo)
-      const measureStart = absTime
-      if (measure && measure.notes.length > 0) {
-        contentEnd = measureStart + measureDuration
-        for (const voice of [1, 2] as const) {
-          const voiceNotes = measure.notes.filter(e => e.voice === voice)
-          if (voiceNotes.length === 0) continue
-          let voiceTime = measureStart
-          for (const event of voiceNotes) {
-            const dur = eventDurationSeconds(event, tempo, measure.tuplets)
-            if (event.type === 'note' && (!includeNoteIds || includeNoteIds.size === 0 || includeNoteIds.has(event.id))) {
-              const arts = (event.articulations ?? []).map(a => a.type)
-              const dyn = dynamicForMeasure(dynamicAt, measureNum)
-              for (const pitch of event.pitches) {
-                const offset = resolved.get(pitch.id) ?? 0
-                const midi = (pitch.octave + 1) * 12 + NOTE_MIDI[pitch.step] + offset
-                onsets.push({ noteId: event.id, pitchId: pitch.id, voice, midi, time: voiceTime, duration: dur, measureNumber: measureNum, articulations: arts, dynamic: dyn })
-              }
-            }
-            voiceTime += dur
-          }
-        }
+    const contentEnd = forEachEventOnset(score, part, (event, startSec, durSec, measureNum) => {
+      if (event.type !== 'note') return
+      if (includeNoteIds && includeNoteIds.size > 0 && !includeNoteIds.has(event.id)) return
+      const arts = (event.articulations ?? []).map(a => a.type)
+      const dyn = dynamicForMeasure(dynamicAt, measureNum)
+      for (const pitch of event.pitches) {
+        const offset = resolved.get(pitch.id) ?? 0
+        const midi = (pitch.octave + 1) * 12 + NOTE_MIDI[pitch.step] + offset
+        onsets.push({ noteId: event.id, pitchId: pitch.id, voice: event.voice, midi, time: startSec, duration: durSec, measureNumber: measureNum, articulations: arts, dynamic: dyn })
       }
-      absTime = measureStart + measureDuration
-    }
+    })
 
     // Pass 2: tie-merge per notehead. A genuine tie (same sounding pitch) extends the earlier
     // head over its continuation and suppresses the continuation's re-attack; chains (C–C–C).

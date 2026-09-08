@@ -3,7 +3,7 @@ import type { Score } from '../types/score'
 import type { PlaybackStatus } from '../types/audio'
 import type { ScrollSync } from './useScrollSync'
 import { buildPlaybackTimeline, buildPagedPlaybackTimeline, xAtTime, xAtTimeSmooth, timeAtX, timeAtPageX, snapToOnset, systemIndexAtTime, type PlaybackTimelinePoint } from '../lib/playback/timeline'
-import { buildSoundingSchedule } from '../lib/playback/schedule'
+import { buildSoundingSchedule, writtenOnsets } from '../lib/playback/schedule'
 import type { SystemLayout } from '../lib/vexflow/renderer'
 
 const CARD_PAD = 16
@@ -56,26 +56,31 @@ export function usePlaybackScroll({ scrollSync, score, system, pages, status, ge
   const rebuild = useCallback(() => {
     const timeline = pages ? buildPagedPlaybackTimeline(score, pages) : buildPlaybackTimeline(score, system)
     timelineRef.current = timeline
-    const { heads, totalSec } = buildSoundingSchedule(score, selectedEventIds?.size ? { includeNoteIds: selectedEventIds } : undefined)
-    if (heads.length === 0) { seekPointsRef.current = timeline; domainEndRef.current = totalSec; return }
+    const scoped = selectedEventIds?.size ? { includeNoteIds: selectedEventIds } : undefined
+    const { totalSec } = buildSoundingSchedule(score, scoped)
+    // The domain is built from WRITTEN onsets, rests included: a piece (or a selection) that opens
+    // with a rest starts at that rest, so the cursor parks where the music begins rather than
+    // skipping ahead to the first audible attack.
+    const onsets = writtenOnsets(score, scoped)
+    if (onsets.length === 0) { seekPointsRef.current = timeline; domainEndRef.current = totalSec; return }
     // The cursor may sit anywhere up to where the music STOPS — well past the last onset, since
-    // that note is still sounding. (Snapping is a separate question: only onsets are targets.)
+    // that event still occupies time. (Snapping is a separate question: only onsets are targets.)
     domainEndRef.current = selectedEventIds?.size
-      ? heads.reduce((end, h) => Math.max(end, h.startSec + h.durSec), 0)
+      ? onsets.reduce((end, o) => Math.max(end, o.endSec), 0)
       : totalSec
 
     if (selectedEventIds?.size) {
       // A selection is the whole piece: the cursor lives on its onsets and nowhere else.
-      const times = [...new Set(heads.map(h => h.startSec))].sort((a, b) => a - b)
+      const times = [...new Set(onsets.map(o => o.startSec))].sort((a, b) => a - b)
       seekPointsRef.current = times.map(t => ({ time: t, x: xAtTimeSmooth(timeline, t) }))
       return
     }
-    // Otherwise the cursor may sit on any engraved position from the first note to the last —
+    // Otherwise the cursor may sit on any engraved position from the first event to the last —
     // including empty bars in between, but never the leading or trailing empty grid, which would
-    // park it somewhere nothing ever plays.
+    // park it somewhere nothing is written.
     let first = Infinity
     let last = 0
-    for (const h of heads) { first = Math.min(first, h.startSec); last = Math.max(last, h.startSec) }
+    for (const o of onsets) { first = Math.min(first, o.startSec); last = Math.max(last, o.startSec) }
     const within = timeline.filter(p => p.time >= first - 1e-9 && p.time <= last + 1e-9)
     seekPointsRef.current = within.length ? within : [{ time: first, x: xAtTimeSmooth(timeline, first) }]
   }, [score, system, pages, selectedEventIds])

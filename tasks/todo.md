@@ -757,3 +757,18 @@ instead of saving silence.
 - Rendering is not cancellable from the UI (the `signal` option exists in `renderScoreToWav` but no
   Cancel button is wired to it).
 
+
+## Multi-measure paste (spill across barlines)
+
+- [x] `src/lib/editing/paste.ts` — pure `planPaste(ctx)` returning actions or `{ ok:false, reason:'no-space' }`
+- [x] Greedy beat decomposition + barline splitting with ties
+- [x] Wire `pasteFromClipboard` in StaffCanvas.tsx + GrandStaffCanvas.tsx to the shared planner
+- [x] Distinct toast: "Not enough space" (paste) vs "Doesn't fit in measure" (note placement)
+- [x] Unit tests in `src/lib/editing/paste.test.ts` (9 tests)
+
+Review: paste no longer inserts at the cursor's gap — it flows into the free run starting at
+the cursor's measure, so it never displaces existing notes or rests. Free run = tail of the
+start measure + each following measure empty for that voice; it stops at the first measure
+holding content and at the end of the piece. Events straddling a barline split into tied
+fragments (`decomposeBeats`), so the copied rhythm survives under each measure's own time
+signature. Voices are laid out independently. On failure nothing is applied.

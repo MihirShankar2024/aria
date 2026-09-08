@@ -1,7 +1,7 @@
 import * as Tone from 'tone'
 import type { Score } from '../../types/score'
 import { loadSoundFont } from './soundfonts'
-import { buildSoundingSchedule } from '../playback/schedule'
+import { buildSoundingSchedule, writtenOnsets } from '../playback/schedule'
 import { performHead } from './performance'
 
 // Samplers from the current playthrough, kept so pause/stop can silence any
@@ -20,8 +20,10 @@ export async function buildAndPlayScore(score: Score, onStop?: () => void, selec
 
   // Playing a selection treats it as the whole piece: it ends after the last selected note rather
   // than running silently to the end of the score.
+  // Measured over WRITTEN events, so a selection that ends on a rest plays through that rest
+  // instead of cutting out at the last attack (and a rest-only selection still has a span).
   const endSec = selectedNoteIds?.size
-    ? heads.reduce((end, h) => Math.max(end, h.startSec + h.durSec), 0)
+    ? writtenOnsets(score, { includeNoteIds: selectedNoteIds }).reduce((end, o) => Math.max(end, o.endSec), 0)
     : totalSec
   if (offsetSec >= endSec) { onStop?.(); return }
 

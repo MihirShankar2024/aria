@@ -25,7 +25,7 @@ export function PlaybackBar({ score, status, onPlay, onPause, onReset, atStart }
         size="icon"
         onClick={() => (isPlaying ? onPause() : onPlay(score))}
         className={btn}
-        title={isPlaying ? 'Pause' : 'Play'}
+        title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
       >
         {isPlaying
           ? <Pause className="h-3.5 w-3.5 fill-white stroke-white" />

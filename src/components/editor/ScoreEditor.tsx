@@ -343,6 +343,14 @@ export function ScoreEditor() {
     play(sc, selectedEventIds, volumesRef.current)
   }, [play, selectedEventIds, revealCursor, getPositionSec])
 
+  // Space toggles playback exactly like the transport button. Ref-backed because the keydown
+  // handler is subscribed once and would otherwise close over a stale status/score.
+  const togglePlaybackRef = useRef<() => void>(() => {})
+  togglePlaybackRef.current = () => {
+    if (status === 'playing') pause()
+    else handlePlay(playbackScore)
+  }
+
   // Committing a comet click/drag: land the cursor and keep it on screen.
   const handleScrubEnd = useCallback((sec: number) => {
     endScrub(sec)
@@ -570,9 +578,12 @@ export function ScoreEditor() {
         case 'e': case '8': setSelectedDuration('eighth'); break
         case 'x': case '1': case '6': setSelectedDuration('sixteenth'); break
         case 'd': setIsDotted(prev => !prev); break
+        case 'r':
+          setIsRest(prev => !prev)
+          break
         case ' ':
           e.preventDefault()
-          setIsRest(prev => !prev)
+          togglePlaybackRef.current()
           break
         case 'f': setSelectedAccidental(prev => { const next = prev === 'flat' ? null : 'flat'; if (next) setIsRest(false); return next }); break
         case '#': setSelectedAccidental(prev => { const next = prev === 'sharp' ? null : 'sharp'; if (next) setIsRest(false); return next }); break
@@ -936,6 +947,7 @@ export function ScoreEditor() {
     onFillComplete: handleFillComplete,
     onInsertComplete: handleInsertComplete,
     onPlaceFailed: () => showToastRef.current('Doesn\'t fit in measure'),
+    onPasteFailed: () => showToastRef.current('Not enough space'),
     onRestsCommitted: handleRestsCommitted,
   }
 

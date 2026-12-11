@@ -1,3 +1,34 @@
+# PDF export — MuseScore-style engraving (plan: ~/.claude/plans/i-want-to-work-indexed-tower.md)
+
+Editor must not change. Print gets its own engraver + sizing profile.
+
+- [x] renderer: optional `spacing` profile on buildSystemLayout/paginate (editor default unchanged)
+- [x] renderer: extract `drawStaffInto` from renderStaff (editor output byte-identical)
+- [x] staffSpecs.ts: shared spec building (ScoreEditor + print)
+- [x] instruments: `shortName`, print display names (B♭)
+- [x] engrave/profile.ts — MuseScore default distances, scale
+- [x] engrave/system.ts — one system → SVG (staves, connectors, names, measure nos, tempo, annotations)
+- [x] engrave/pages.ts — pure vertical pagination (title block, page numbers)
+- [x] PrintDocument + print hookup + print CSS (editor view untouched during print)
+- [x] tests: layout/pages unit tests; existing suite unchanged
+- [x] verify: editor screenshots before/after; PDF vs MuseScore reference
+
+## Review (2026-12-11)
+- Editor unchanged: characterization snapshot (renderSnapshot.test.ts) built on the ORIGINAL renderer
+  passes on the refactored one; 67/73 staff-card screenshots pixel-identical, the rest differ only
+  in animated-background pixels at card corners.
+- Print-only time-signature carry (`restateTimeSig: false`) — editor page mode still restates it.
+- Export paper choice no longer mutates editor page-mode width (separate `printPaper` state).
+- Verified in headless Chrome: Letter 612×792pt / A4 595×842pt PDFs, page counts match, no blank pages.
+- Numbers in profile.ts are MuseScore defaults from memory, not checked against a .mscz; horizontal
+  density tuned by eye (≈4 bars of quarters per system on Letter).
+- Not done: MusicXML-in-MuseScore check; part extraction.
+- Follow-up: glyphs were ~70% size (VexFlow sizes for 10px spaces, Aria uses 14px). Print now runs
+  inside `withGlyphScale(1.4)` (renderer.ts) — noteheads fill a space, stems 3.5sp. Editor unchanged
+  (test asserts editor SVG identical after a print, and MetricsDefaults/STEM_HEIGHT restored).
+
+---
+
 # AI changes — pitch display, meter capacity, marking placement engine
 
 ## 1. AI talks/reads pitch in the user's DISPLAYED space (concert vs transposed view)  [SMALL]

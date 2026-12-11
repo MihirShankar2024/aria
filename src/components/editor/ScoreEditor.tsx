@@ -20,17 +20,20 @@ import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
 import { FileMenu } from './FileMenu'
 import { ExportDialog } from './ExportDialog'
-import { printWhenReady, setPrintPageSize } from '../../lib/export/print'
+import { loadPrintFonts, printWhenReady, setPrintPageSize } from '../../lib/export/print'
+import { engraveScore, type PrintPage } from '../../lib/export/engrave'
+import { PrintDocument } from './PrintDocument'
 import { exportScore } from '../../lib/export'
 import { PAGE_SIZES, pageContentWidth, type PageSizeId } from '../../lib/export/pageSize'
 import { PlaybackBar } from '../playback/PlaybackBar'
 import { PlaybackComet } from '../playback/PlaybackComet'
 import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type StaffSpec, type SystemLayout } from '../../lib/vexflow/renderer'
 import { paginate } from '../../lib/vexflow/pagination'
+import { buildStaffSpecs } from '../../lib/vexflow/staffSpecs'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
-import { transposeChromatic, diatonicStep, transposeKeySigForDisplay, transposeMeasuresForDisplay } from '../../lib/transposition/transpose'
+import { transposeChromatic, diatonicStep } from '../../lib/transposition/transpose'
 import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, sameSelection, type SelectionDrag } from './noteSelection'
 import { setClipboard } from './clipboard'
 import type { PendingRest } from './useDeleteTrail'
@@ -151,9 +154,14 @@ export function ScoreEditor() {
   // Usable page width, measured from the score pane. 0 until the first layout effect runs.
   const [pageWidth, setPageWidth] = useState(0)
   // Paper size for page mode. 'fit' keeps the fluid, pane-width behaviour; a real size pins the
-  // engraved width so page mode is WYSIWYG and a print is reproducible at any window size.
-  const [pageSize, setPageSize] = useState<PageSizeId>('fit')
+  // engraved width. Only printing ever pinned it, and printing now engraves its own pages, so page
+  // mode stays fluid — the pinned-size path is kept for when page mode gets its own paper picker.
+  const [pageSize] = useState<PageSizeId>('fit')
   const [exportOpen, setExportOpen] = useState(false)
+  // Paper for PDF export. Separate from `pageSize` so exporting never changes the editor's view.
+  const [printPaper, setPrintPaper] = useState<'letter' | 'a4'>('letter')
+  // The engraved pages while the print dialog is open; null otherwise.
+  const [printPages, setPrintPages] = useState<PrintPage[] | null>(null)
   const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set())
   // Cross-track rubber band. Owned here (in client coords) and tracked at the window level so a
   // single drag can span multiple track canvases and survive the pointer crossing between them.
@@ -238,27 +246,7 @@ export function ScoreEditor() {
   // pass sees the same signature — hence `transposedView` in the deps, and each part taking its OWN
   // source score's globals rather than a single conflated one.
   const staffSpecs = useMemo(() => {
-    const specsFor = (src: Score): StaffSpec[] =>
-      groupParts(src.parts).flatMap((group): StaffSpec[] =>
-        group.type === 'grand'
-          // Piano is never transposed, and its two staves are notationally linked: both take the
-          // treble's signatures.
-          ? [
-              { measures: group.treble.measures, keySig: src.globalKeySig, timeSig: src.globalTimeSig, clef: 'treble', isGrand: true },
-              { measures: group.bass.measures, keySig: src.globalKeySig, timeSig: src.globalTimeSig, clef: 'bass', isGrand: true },
-            ]
-          : [{
-              measures: transposedView
-                ? transposeMeasuresForDisplay(group.part.measures, group.part.instrument)
-                : group.part.measures,
-              keySig: transposedView
-                ? transposeKeySigForDisplay(src.globalKeySig, group.part.instrument)
-                : src.globalKeySig,
-              timeSig: src.globalTimeSig,
-              clef: group.part.clef ?? 'treble',
-              isGrand: false,
-            }],
-      )
+    const specsFor = (src: Score): StaffSpec[] => buildStaffSpecs(src, transposedView)
     return previewScore ? [...specsFor(score), ...specsFor(previewScore)] : specsFor(score)
   }, [score, previewScore, transposedView])
 
@@ -276,21 +264,15 @@ export function ScoreEditor() {
     [pageView, engravedWidth, staffSpecs],
   )
 
-  // Printing needs the paginated layout, so it switches page mode on (and a real paper size) before
-  // handing off to the browser, then restores whatever the user had. `printWhenReady` waits for the
-  // re-layout and for Bravura to load, so the PDF never captures the old width or fallback glyphs.
-  const printScore = useCallback(() => {
-    const priorView = pageView
-    const priorSize = pageSize
-    const size = pageSize === 'fit' ? 'letter' : pageSize
-    setPrintPageSize(PAGE_SIZES[size].cssSize)
-    setPageView(true)
-    setPageSize(size)
-    printWhenReady(() => {
-      setPageView(priorView)
-      setPageSize(priorSize)
-    })
-  }, [pageView, pageSize])
+  // Printing engraves the score afresh at print size (see lib/export/engrave) and mounts those pages
+  // only for the duration of the print dialog; the editor's own view is never touched. Fonts load
+  // first because the engraver measures instrument names with them.
+  const printScore = useCallback(async () => {
+    await loadPrintFonts()
+    setPrintPageSize(PAGE_SIZES[printPaper].cssSize)
+    setPrintPages(engraveScore(score, { pageSize: printPaper, transposed: transposedView }))
+    printWhenReady(() => setPrintPages(null))
+  }, [score, printPaper, transposedView])
   // The keydown handler is registered once, so it reaches the current printScore through a ref
   // rather than closing over a stale one.
   const printScoreRef = useRef<() => void>(() => {})
@@ -1349,10 +1331,11 @@ export function ScoreEditor() {
         score={score}
         open={exportOpen}
         onOpenChange={setExportOpen}
-        pageSize={pageSize}
-        onPageSizeChange={setPageSize}
+        pageSize={printPaper}
+        onPageSizeChange={size => { if (size !== 'fit') setPrintPaper(size) }}
         onPrint={printScore}
       />
+      {printPages && <PrintDocument pages={printPages} />}
 
       <RemoveTrackDialog
         trackName={removeTarget?.name ?? null}

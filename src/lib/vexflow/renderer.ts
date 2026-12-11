@@ -14,7 +14,10 @@ import {
   Stem,
   StaveTie,
   StaveConnector,
+  Barline,
+  Metrics,
   MetricsDefaults,
+  VexFlow,
 } from 'vexflow'
 import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, GlyphOffset, VoiceNumber, Tuplet as TupletDef, ArticulationType } from '../../types/score'
 import { measureCapacity, measureCapacityR, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeatsR, displayTupletRatio } from '../beats'
@@ -22,7 +25,7 @@ import { type Rational, r as rat, add as radd, key as rkey } from '../rational'
 import { newPitchId } from '../pitch'
 import { samePitch } from '../ties'
 import { computeCurvePlacement } from './curvePlacement'
-import { buildColumns, minWidthOf, columnIndex, type ColumnExtent, type MeasureColumns } from './columns'
+import { buildColumns, minWidthOf, columnIndex, springSum, type ColumnExtent, type MeasureColumns } from './columns'
 
 const NOTE_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B']
 
@@ -52,6 +55,31 @@ MetricsDefaults.Accidental.noteheadAccidentalPadding = 12
 // Keep inter-accidental spacing close to default; the issue is head clearance.
 MetricsDefaults.Accidental.accidentalSpacing = 7
 MetricsDefaults.Accidental.leftPadding = 6
+
+/**
+ * Run `fn` with every notation glyph (noteheads, clefs, accidentals, rests, flags, signatures) and
+ * every default stem drawn at `scale` × VexFlow's default size, then restore the defaults.
+ *
+ * VexFlow sizes glyphs for 10px staff spaces; Aria draws 14px spaces, so at the defaults a notehead
+ * fills only ~70% of a space. The print engraver passes STAFF_SPACE_PX / 10 to get true engraving
+ * proportions on paper without touching the editor. Glyph size is global VexFlow state, so this is
+ * only safe around synchronous work — which engraving is — and the `finally` guarantees the editor
+ * never inherits it. Font metrics are cached per element type, hence the cache clears.
+ */
+export function withGlyphScale<T>(scale: number, fn: () => T): T {
+  const fontSize = MetricsDefaults.fontSize
+  const stemHeight = VexFlow.STEM_HEIGHT
+  MetricsDefaults.fontSize = fontSize * scale
+  VexFlow.STEM_HEIGHT = stemHeight * scale
+  Metrics.clear()
+  try {
+    return fn()
+  } finally {
+    MetricsDefaults.fontSize = fontSize
+    VexFlow.STEM_HEIGHT = stemHeight
+    Metrics.clear()
+  }
+}
 
 
 // A slur between two different pitches anchored exactly at each notehead reads too
@@ -88,6 +116,8 @@ const R_ZERO = rat(0)
  * staves that get drawn — otherwise the measured offset is wrong and every note shifts.
  */
 const STAVE_OPTIONS = { spacingBetweenLinesPx: 14 }
+/** The editor's staff space (distance between staff lines), px. */
+export const STAFF_SPACE_PX = STAVE_OPTIONS.spacingBetweenLinesPx
 const LEFT_MARGIN = 10
 const RIGHT_MARGIN = 10
 const NOTE_PAD = 24
@@ -101,6 +131,49 @@ const SNAP_STEP = 32
 const SPACING_FACTOR = 1.5
 const BLEND_FACTOR = 0.35
 export const STAFF_HEIGHT = 208
+
+/**
+ * How generously measures are spaced horizontally. The editor and the print engraver lay out the
+ * same music with the same column engine, but want different density: the editor wants roomy
+ * measures that are easy to click into, paper wants MuseScore-like economy. Everything that decides
+ * a measure's WIDTH (never a glyph's shape) lives here, so the two can differ without forking code.
+ */
+export interface SpacingProfile {
+  /** Note-area floor for any measure, px. */
+  minNoteArea: number
+  /** Cap on a measure's preferred note area (never below its collision floor), px. */
+  maxNoteArea: number
+  /** Preferred widths round UP to a multiple of this, px (1 = no snapping). */
+  snapStep: number
+  /** Preferred width as a multiple of the collision floor. */
+  spacingFactor: number
+  /** 0..1: how far each measure's width is pulled toward the system's widest measure. */
+  blend: number
+  /** Trailing pad between the last column and the barline, px. */
+  notePad: number
+  /** Breathing room after clef/key/time glyphs, px. */
+  postDecorPad: number
+  /** Reserve the generous fixed signature allowance (editor) instead of only what is measured. */
+  decorAllowance: boolean
+  /**
+   * Duration-driven spacing: px per unit of the columns' sublinear spring sum (a quarter note = 1
+   * unit, see `springSum`). 0 disables it, leaving width to the collision floor and `minNoteArea`.
+   */
+  durationUnit: number
+}
+
+/** The editor's spacing. Omitting `spacing` anywhere means this — the editor never changes. */
+export const EDITOR_SPACING: SpacingProfile = Object.freeze({
+  minNoteArea: MIN_NOTE_AREA,
+  maxNoteArea: MAX_NOTE_AREA,
+  snapStep: SNAP_STEP,
+  spacingFactor: SPACING_FACTOR,
+  blend: BLEND_FACTOR,
+  notePad: NOTE_PAD,
+  postDecorPad: POST_DECOR_PAD,
+  decorAllowance: true,
+  durationUnit: 0,
+})
 
 // Key signature: fifths → VexFlow key name
 const FIFTHS_TO_KEY = ['Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#']
@@ -193,9 +266,10 @@ function extentsOf(built: BuiltMeasure, clef: Clef): ColumnExtent[] {
  * Preferred note-area width for a measure, from its collision floor. Content-proportional: a busy
  * measure asks for more room than a sparse one, capped so no single measure runs away.
  */
-function preferredWidth(min: number): number {
-  const cap = Math.max(MAX_NOTE_AREA, Math.ceil(min))
-  const preferred = snapUp(Math.min(Math.max(Math.ceil(min * SPACING_FACTOR), MIN_NOTE_AREA), cap), SNAP_STEP)
+function preferredWidth(min: number, sp: SpacingProfile, durationWidth = 0): number {
+  const cap = Math.max(sp.maxNoteArea, Math.ceil(min))
+  const wanted = Math.max(Math.ceil(min * sp.spacingFactor), Math.ceil(durationWidth), sp.minNoteArea)
+  const preferred = snapUp(Math.min(wanted, cap), sp.snapStep)
   return Math.max(preferred, Math.ceil(min))
 }
 
@@ -230,15 +304,22 @@ export interface StaveDecorSpec {
 }
 
 /** Per-measure decorations from the effective-signature walk. */
-export function decorSpecsFor(effKeySigs: KeySig[], effTimeSigs: TimeSig[], clef: Clef): StaveDecorSpec[] {
+export function decorSpecsFor(
+  effKeySigs: KeySig[],
+  effTimeSigs: TimeSig[],
+  clef: Clef,
+  /** The time signature in force before measure 0 (a continuing system); see `StaffSpec`. */
+  carriedTimeSig?: TimeSig,
+): StaveDecorSpec[] {
   return effKeySigs.map((curKey, i) => {
     const curTs = effTimeSigs[i]
     if (i === 0) {
+      const sameMeter = !!carriedTimeSig && carriedTimeSig.beats === curTs.beats && carriedTimeSig.beatType === curTs.beatType
       return {
         clef,
         // Skip 'C' so C major doesn't draw an empty key signature.
         keySig: curKey.fifths !== 0 ? { key: fifthsToVexKey(curKey.fifths) } : undefined,
-        timeSig: `${curTs.beats}/${curTs.beatType}`,
+        timeSig: sameMeter ? undefined : `${curTs.beats}/${curTs.beatType}`,
       }
     }
     const prevKey = effKeySigs[i - 1]
@@ -314,6 +395,13 @@ export interface StaffSpec {
   clef: Clef
   /** Grand-staff members carry the extra brace allowance on measure 0. */
   isGrand?: boolean
+  /**
+   * The time signature in force just before `measures[0]`, when this spec continues an earlier
+   * system. Engraving convention restates clef and key at every system but the meter only where it
+   * changes; set this (via `sliceStaffSpec`'s `restateTimeSig: false`) to follow it. Unset — the
+   * editor's behaviour — restates everything.
+   */
+  carriedTimeSig?: TimeSig
 }
 
 /** A half-open measure-index range: `[start, end)`. */
@@ -335,12 +423,17 @@ export interface MeasureRange {
  * the slice's first bar as a fresh start and re-states clef + key + time on it, which is precisely
  * what a new system must do.
  */
-export function sliceStaffSpec(spec: StaffSpec, range: MeasureRange): StaffSpec {
+export function sliceStaffSpec(spec: StaffSpec, range: MeasureRange, opts: { restateTimeSig?: boolean } = {}): StaffSpec {
+  const start = Math.max(0, range.start)
+  const carriedTimeSig = opts.restateTimeSig === false
+    ? (start > 0 ? effectiveTimeSigAt(spec.measures, start - 1, spec.timeSig) : spec.carriedTimeSig)
+    : undefined
   return {
     ...spec,
     measures: spec.measures.slice(range.start, range.end),
-    keySig: effectiveKeySigAt(spec.measures, Math.max(0, range.start), spec.keySig),
-    timeSig: effectiveTimeSigAt(spec.measures, Math.max(0, range.start), spec.timeSig),
+    keySig: effectiveKeySigAt(spec.measures, start, spec.keySig),
+    timeSig: effectiveTimeSigAt(spec.measures, start, spec.timeSig),
+    carriedTimeSig,
   }
 }
 
@@ -351,6 +444,8 @@ export interface BuildSystemLayoutOptions {
    * right edge. Omit for scroll mode, where width follows the music.
    */
   targetWidth?: number
+  /** Horizontal density. Omitted = `EDITOR_SPACING`, so editor layouts are unaffected. */
+  spacing?: SpacingProfile
 }
 
 /**
@@ -390,6 +485,8 @@ export interface SystemLayout {
   /** The shared rhythmic grid per measure index — same onsets, same x, on every staff. */
   columns: MeasureColumns[]
   totalWidth: number
+  /** Trailing pad the layout reserved before each barline; the draw pass formats inside it. */
+  notePad: number
 }
 
 // Note-start depends only on left-side modifiers, so the probe's own width is irrelevant.
@@ -402,9 +499,10 @@ const PROBE_WIDTH = 500
  * Each column is still sized to its busiest content — only now "busiest" is taken across all staves.
  */
 export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOptions = {}): SystemLayout {
+  const sp = opts.spacing ?? EDITOR_SPACING
   const measureCount = staves.reduce((mx, st) => Math.max(mx, st.measures.length), 0)
   if (measureCount === 0) {
-    return { measureCount: 0, staveWidths: [], noteStartOffsets: [], usableWidths: [], measureX: [], columns: [], totalWidth: LEFT_MARGIN + RIGHT_MARGIN }
+    return { measureCount: 0, staveWidths: [], noteStartOffsets: [], usableWidths: [], measureX: [], columns: [], totalWidth: LEFT_MARGIN + RIGHT_MARGIN, notePad: sp.notePad }
   }
 
   const perStaff = staves.map(st => {
@@ -417,7 +515,7 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
       effKs,
       extents: built.map(b => extentsOf(b, st.clef)),
       capacities: built.map(b => b.capacity),
-      decorSpecs: decorSpecsFor(effKs, effTs, st.clef),
+      decorSpecs: decorSpecsFor(effKs, effTs, st.clef, st.carriedTimeSig),
     }
   })
 
@@ -435,10 +533,13 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
     mins.push(minWidthOf(pooled))
   }
 
-  const raws = mins.map(m => (m > 0 ? preferredWidth(m) : MIN_NOTE_AREA))
+  const raws = mins.map((m, i) => {
+    const durationWidth = sp.durationUnit > 0 ? sp.durationUnit * springSum(extentsPerMeasure[i], capacities[i]) : 0
+    return m > 0 || durationWidth > 0 ? preferredWidth(m, sp, durationWidth) : sp.minNoteArea
+  })
   const maxWidth = Math.max(...raws)
   let noteAreaWidths = raws.map((w, i) =>
-    Math.max(Math.round(w + BLEND_FACTOR * (maxWidth - w)), Math.ceil(mins[i])),
+    Math.max(Math.round(w + sp.blend * (maxWidth - w)), Math.ceil(mins[i])),
   )
 
   // Cause A: the shared note-start is the widest signature area any staff needs at this measure.
@@ -457,8 +558,10 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
   // seven-accidental signature outgrows the FIRST_MEASURE_ALLOWANCE guess.
   const overheads = noteAreaWidths.map((_, i) => {
     let allowance = 0
-    for (const ps of perStaff) allowance = Math.max(allowance, decorForMeasure(ps.effKs, ps.effTs, i, ps.isGrand))
-    return NOTE_PAD + Math.max(allowance, noteStartOffsets[i] + POST_DECOR_PAD)
+    if (sp.decorAllowance) {
+      for (const ps of perStaff) allowance = Math.max(allowance, decorForMeasure(ps.effKs, ps.effTs, i, ps.isGrand))
+    }
+    return sp.notePad + Math.max(allowance, noteStartOffsets[i] + sp.postDecorPad)
   })
 
   // Page mode: the system must end on the page's right edge, so the note areas — the only elastic
@@ -487,7 +590,7 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
   const usableWidths = staveWidths.map((width, i) => {
     const probe = new Stave(0, 0, width, STAVE_OPTIONS)
     probe.setNoteStartX(noteStartOffsets[i])
-    return Math.max(probe.getNoteEndX() - probe.getNoteStartX() - NOTE_PAD, 1)
+    return Math.max(probe.getNoteEndX() - probe.getNoteStartX() - sp.notePad, 1)
   })
 
   // Cause B, step 2: solve each measure's shared rhythmic grid into its final note area.
@@ -502,7 +605,7 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
     x += w
   }
 
-  return { measureCount, staveWidths, noteStartOffsets, usableWidths, measureX, columns, totalWidth: x + RIGHT_MARGIN }
+  return { measureCount, staveWidths, noteStartOffsets, usableWidths, measureX, columns, totalWidth: x + RIGHT_MARGIN, notePad: sp.notePad }
 }
 
 export function midiToPitch(midi: number): Pitch {
@@ -899,6 +1002,7 @@ function formatDrawCollect(
     intraChordConflicts: Array<{ noteId: string; measureIndex: number; pitchIndex: number; headIndex: number; overlapPx: number }>
   },
   previewIds?: Set<string>,
+  notePad: number = NOTE_PAD,
 ): void {
   const { voices, voiceBeamGroups, voiceNumbers, realNotes, events, tuplets } = built
   if (voices.length === 0) return
@@ -907,7 +1011,7 @@ function formatDrawCollect(
   // Give every note its stave before formatting so VexFlow's accidental column layout
   // uses pixel-accurate line positions and clears displaced noteheads.
   voices.forEach(v => v.getTickables().forEach(t => t.setStave(stave)))
-  const formatWidth = stave.getNoteEndX() - stave.getNoteStartX() - NOTE_PAD
+  const formatWidth = stave.getNoteEndX() - stave.getNoteStartX() - notePad
   const targetWidth = Math.max(noteAreaWidth, formatWidth)
   // ONE path for every measure — single-voice, multi-voice, treble and bass. Format each voice
   // alone so its accidentals, dots and stems resolve, then let the system's shared column table
@@ -1094,21 +1198,93 @@ export function renderStaff({
   const renderer = new Renderer(container as HTMLDivElement, Renderer.Backends.SVG)
   const ctx = renderer.getContext()
 
-  // Compute effective per-measure sigs (walk-backwards propagation).
-  const effTimeSigs = measures.map((_, i) => effectiveTimeSigAt(measures, i, timeSig))
-  const effKeySigs  = measures.map((_, i) => effectiveKeySigAt(measures, i, keySig))
-
-  // Pass 1 — build voices, and take the system-wide layout. When no system is supplied (the
-  // scratch renders: ghost note, insert staff, smoke test) this staff IS the system — a degenerate
-  // one-staff case of exactly the same computation, so there is only ever one code path.
-  const built = measures.map((m, i) => buildMeasure(m, effTimeSigs[i], clef))
+  // When no system is supplied (the scratch renders: ghost note, insert staff, smoke test) this
+  // staff IS the system — a degenerate one-staff case of exactly the same computation, so there is
+  // only ever one code path.
   const sys = systemLayout ?? buildSystemLayout([{ measures, keySig, timeSig, clef }])
-  const staveWidths: number[] = sys.staveWidths.slice(0, measures.length)
-  const noteStartOffsets = sys.noteStartOffsets
-  const decorSpecs = decorSpecsFor(effKeySigs, effTimeSigs, clef)
-
+  const staveWidths = sys.staveWidths.slice(0, measures.length)
   const totalWidth = LEFT_MARGIN + staveWidths.reduce((a, b) => a + b, 0) + RIGHT_MARGIN
   renderer.resize(totalWidth, STAFF_HEIGHT)
+
+  const drawn = drawStaffInto(ctx, {
+    measures, timeSig, keySig, clef, ties, staveY, x0: LEFT_MARGIN, sys,
+    initialTempo, tempoChanges, previewIds, ledgerGuides: true,
+  })
+
+  return {
+    width: totalWidth,
+    height: STAFF_HEIGHT,
+    measures: drawn.measures,
+    notes: drawn.notes,
+    glyphs: drawn.glyphs,
+    tempoMarks: drawn.tempoMarks,
+    ties: drawn.ties,
+    decorations: drawn.decorations,
+  }
+}
+
+type VexContext = ReturnType<InstanceType<typeof Renderer>['getContext']>
+
+export interface DrawStaffOptions {
+  measures: Measure[]
+  timeSig: TimeSig
+  keySig: KeySig
+  clef: Clef
+  ties?: Tie[]
+  /** Stave top y (VexFlow's stave y, above the space it reserves over the top line). */
+  staveY: number
+  /** x of the first measure's left edge. */
+  x0: number
+  /** The system this staff belongs to; widths and columns are shared with every other staff. */
+  sys: SystemLayout
+  initialTempo?: number
+  tempoChanges?: { measureNumber: number; tempo: number }[]
+  previewIds?: Set<string>
+  /** The editor's faint aiming lines above/below the staff. Never on paper. */
+  ledgerGuides: boolean
+  /**
+   * Measures whose signatures this staff follows. A grand staff's bass deliberately takes the
+   * treble's signatures (see renderGrandStaff); default is the staff's own measures.
+   */
+  sigMeasures?: Measure[]
+  /** Close the last measure with a final (thin-thick) barline — the end of a printed score. */
+  finalBarline?: boolean
+  /** See `StaffSpec.carriedTimeSig`; must match what the system layout was built from. */
+  carriedTimeSig?: TimeSig
+}
+
+export interface DrawnStaff {
+  measures: MeasureGeometry[]
+  notes: NoteGeometry[]
+  glyphs: GlyphGeometry[]
+  tempoMarks: TempoMarkGeometry[]
+  ties: TieGeometry[]
+  decorations: DecorGeometry[]
+  /** The drawn VexFlow staves, one per measure — for connectors that span several staves. */
+  staves: Stave[]
+}
+
+/**
+ * Draw one staff of a system into an existing context: staves, signatures, notes, beams, tuplets and
+ * ties, collecting the geometry the editor's overlays and the print engraver's placement need.
+ *
+ * This is the shared drawing core. The editor reaches it through `renderStaff` (one staff per SVG,
+ * with ledger guides); the print engraver calls it once per staff to stack a whole system into one
+ * SVG. Glyphs are identical either way — only the caller's sizing and chrome differ.
+ */
+export function drawStaffInto(ctx: VexContext, o: DrawStaffOptions): DrawnStaff {
+  const { measures, timeSig, keySig, clef, ties = [], staveY, sys, initialTempo, tempoChanges = [], previewIds } = o
+  const sigMeasures = o.sigMeasures ?? measures
+
+  // Compute effective per-measure sigs (walk-backwards propagation).
+  const effTimeSigs = measures.map((_, i) => effectiveTimeSigAt(sigMeasures, i, timeSig))
+  const effKeySigs  = measures.map((_, i) => effectiveKeySigAt(sigMeasures, i, keySig))
+
+  // Pass 1 — build voices against the system-wide layout.
+  const built = measures.map((m, i) => buildMeasure(m, effTimeSigs[i], clef))
+  const staveWidths: number[] = sys.staveWidths.slice(0, measures.length)
+  const noteStartOffsets = sys.noteStartOffsets
+  const decorSpecs = decorSpecsFor(effKeySigs, effTimeSigs, clef, o.carriedTimeSig)
 
   // Pass 2 — layout and draw.
   const geometry: MeasureGeometry[] = []
@@ -1118,7 +1294,8 @@ export function renderStaff({
   const tempoMarkGeometry: TempoMarkGeometry[] = []
   const decorGeometry: DecorGeometry[] = []
   const vexById = new Map<string, StaveNote>()
-  let x = LEFT_MARGIN
+  const staves: Stave[] = []
+  let x = o.x0
 
   measures.forEach((measure, idx) => {
     const staveWidth = staveWidths[idx]
@@ -1153,9 +1330,11 @@ export function renderStaff({
     // Must come after all modifiers — `setNoteStartX` overrides what `format()` computed — and
     // before `draw()`, which only re-formats when the stave has not been formatted yet.
     stave.setNoteStartX(x + noteStartOffsets[idx])
+    if (o.finalBarline && idx === measures.length - 1) stave.setEndBarType(Barline.type.END)
 
     stave.setContext(ctx).draw()
-    drawLedgerGuides(ctx, stave)
+    if (o.ledgerGuides) drawLedgerGuides(ctx, stave)
+    staves.push(stave)
 
     // Tempo marking above the stave.
     const tempoAtMeasure = getTempoAtMeasure(measure.number, initialTempo, tempoChanges)
@@ -1170,7 +1349,7 @@ export function renderStaff({
 
     formatDrawCollect(built[idx], stave, ctx, idx, staveY, sys.usableWidths[idx], sys.columns[idx], {
       vexById, noteGeometry, glyphGeometry, intraChordConflicts,
-    }, previewIds)
+    }, previewIds, sys.notePad)
 
     geometry.push({ x, width: staveWidth, noteStartX: stave.getNoteStartX() })
     x += staveWidth
@@ -1180,14 +1359,13 @@ export function renderStaff({
   const tieGeometry = drawTies(ties, measures, vexById, ctx, previewIds)
 
   return {
-    width: totalWidth,
-    height: STAFF_HEIGHT,
     measures: geometry,
     notes: noteGeometry,
     glyphs: glyphGeometry,
     tempoMarks: tempoMarkGeometry,
     ties: tieGeometry,
     decorations: decorGeometry,
+    staves,
   }
 }
 

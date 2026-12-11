@@ -4,6 +4,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   trumpet_bb: {
     key: 'trumpet_bb',
     displayName: 'Trumpet in Bb',
+    shortName: 'Tpt.',
     transposition: 2,          // sounds a major 2nd lower than written
     clef: 'treble',
     rangeMin: 52,              // E3 concert (written F#3)
@@ -16,6 +17,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   piano: {
     key: 'piano',
     displayName: 'Piano',
+    shortName: 'Pno.',
     transposition: 0,
     clef: 'treble',
     rangeMin: 21,              // A0
@@ -28,6 +30,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   violin: {
     key: 'violin',
     displayName: 'Violin',
+    shortName: 'Vln.',
     transposition: 0,
     clef: 'treble',
     rangeMin: 55,              // G3
@@ -40,6 +43,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   alto_saxophone: {
     key: 'alto_saxophone',
     displayName: 'Alto Saxophone (Eb)',
+    shortName: 'A. Sax.',
     transposition: 9,          // written a major 6th above concert (Eb instrument)
     clef: 'treble',
     rangeMin: 49,              // Db3 concert (written Bb3)
@@ -52,6 +56,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   french_horn: {
     key: 'french_horn',
     displayName: 'Horn in F',
+    shortName: 'Hn.',
     transposition: 7,          // written a perfect 5th above concert
     clef: 'treble',
     rangeMin: 34,              // Bb1 concert
@@ -64,6 +69,7 @@ export const INSTRUMENT_DB: Record<string, InstrumentConfig> = {
   piano_bass: {
     key: 'piano_bass',
     displayName: 'Piano (Bass)',
+    shortName: 'Pno.',
     transposition: 0,
     clef: 'bass',
     rangeMin: 21,              // A0

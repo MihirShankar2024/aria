@@ -1,23 +1,18 @@
 /**
  * PDF export, by way of the browser's own print pipeline.
  *
- * There is no PDF library here on purpose. The score is already laid out as paginated DOM — see
- * `paginate` and the `[data-score-page]` sheets — and printing it keeps the output vector, keeps
- * the real fonts, and needs no dependency. The visible score is not a single SVG (VexFlow's SVG,
- * absolutely-positioned annotation spans and overlay SVGs are separate layers), so composing one
- * document ourselves would mean reimplementing that stacking; the print stylesheet in index.css
- * simply hides the chrome and lets the browser flow the sheets onto paper.
+ * There is no PDF library here on purpose. The print engraver (`./engrave`) produces finished
+ * pages as SVG, and printing them keeps the output vector, keeps the real fonts, and needs no
+ * dependency. The print stylesheet in index.css swaps the app out for those pages.
  *
  * The trade-off is that the user sees a Print dialog and chooses "Save as PDF" themselves.
  */
 
 /**
- * Print once the pending layout change has actually been painted.
+ * Print once the pages just mounted have actually been painted.
  *
- * Callers switch to page mode and pin a paper width immediately before printing, so going straight
- * to `window.print()` would snapshot the old layout. Two animation frames cover React's commit and
- * the browser's re-layout; waiting on `document.fonts` then avoids printing before Bravura has
- * loaded, which would put fallback glyphs in the PDF.
+ * Two animation frames cover React's commit and the browser's layout; waiting on `document.fonts`
+ * then avoids printing before Bravura has loaded, which would put fallback glyphs in the PDF.
  */
 export function printWhenReady(onDone?: () => void): void {
   const finish = () => {
@@ -53,5 +48,20 @@ export function setPrintPageSize(cssSize: string): void {
     style.id = PAGE_STYLE_ID
     document.head.appendChild(style)
   }
-  style.textContent = `@page { size: ${cssSize}; margin: 0.5in; }`
+  // Margin 0: the engraved pages are full sheets that draw their own margins.
+  style.textContent = `@page { size: ${cssSize}; margin: 0; }`
+}
+
+/**
+ * Load the fonts the engraver measures and draws with BEFORE engraving. Instrument-name widths are
+ * measured with canvas text metrics, which silently use a fallback font if the real one is not
+ * loaded yet — the name column would then be sized for the wrong font.
+ */
+export async function loadPrintFonts(): Promise<void> {
+  if (!document.fonts?.load) return
+  await Promise.all([
+    document.fonts.load('30px Bravura'),
+    document.fonts.load('16px Lora'),
+    document.fonts.load('bold 16px Lora'),
+  ]).catch(() => { /* print with whatever is available */ })
 }

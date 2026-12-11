@@ -15,6 +15,7 @@ export type SoundFontStatus = 'unloaded' | 'loading' | 'ready' | 'error'
 export interface InstrumentConfig {
   key: string
   displayName: string
+  shortName?: string        // abbreviated name for later systems of a printed score ('Tpt.')
   transposition: number     // semitones up from concert pitch (e.g. Bb trumpet = 2)
   clef: 'treble' | 'bass' | 'alto'
   rangeMin: number          // MIDI note number

@@ -14,7 +14,7 @@
  * Justification comes last: `buildSystemLayout`'s `targetWidth` stretches the note areas (never the
  * signatures, never past a collision floor) so the closing barline lands on the page edge.
  */
-import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type StaffSpec, type SystemLayout } from './renderer'
+import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type SpacingProfile, type StaffSpec, type SystemLayout } from './renderer'
 
 /** One page: the measures it holds, and the justified layout every staff on it shares. */
 export interface PagedSystem extends MeasureRange {
@@ -33,9 +33,18 @@ const MAX_ADJUST_STEPS = 8
 const measureCountOf = (staves: StaffSpec[]): number =>
   staves.reduce((mx, st) => Math.max(mx, st.measures.length), 0)
 
+export interface PaginateOptions {
+  /** Horizontal density; omitted = the editor's. */
+  spacing?: SpacingProfile
+  /** Fill ratio at or above which the final system is justified; default `LAST_SYSTEM_JUSTIFY_THRESHOLD`. */
+  lastSystemFill?: number
+  /** Restate the time signature at every system (editor default) or only where it changes (print). */
+  restateTimeSig?: boolean
+}
+
 /** Build the system holding `[start, end)`, unjustified — its natural width is the fit test. */
-function probe(staves: StaffSpec[], range: MeasureRange): SystemLayout {
-  return buildSystemLayout(staves.map(st => sliceStaffSpec(st, range)))
+function probe(staves: StaffSpec[], range: MeasureRange, spacing?: SpacingProfile, restateTimeSig?: boolean): SystemLayout {
+  return buildSystemLayout(staves.map(st => sliceStaffSpec(st, range, { restateTimeSig })), { spacing })
 }
 
 /**
@@ -44,13 +53,15 @@ function probe(staves: StaffSpec[], range: MeasureRange): SystemLayout {
  * A measure too wide for the page still gets its own system and overflows — refusing to lay it out
  * would be worse than showing it.
  */
-export function paginate(staves: StaffSpec[], pageWidth: number): PagedSystem[] {
+export function paginate(staves: StaffSpec[], pageWidth: number, opts: PaginateOptions = {}): PagedSystem[] {
+  const { spacing, restateTimeSig } = opts
+  const lastFill = opts.lastSystemFill ?? LAST_SYSTEM_JUSTIFY_THRESHOLD
   const total = measureCountOf(staves)
   if (total === 0 || pageWidth <= 0) return []
 
   // Unjustified whole-score widths: a good enough guess at what each measure costs. It ignores the
   // clef/key restated at a system head, so it always guesses HIGH — the adjust loop trims.
-  const natural = buildSystemLayout(staves)
+  const natural = buildSystemLayout(staves, { spacing })
   const fixedMargins = natural.totalWidth - natural.staveWidths.reduce((a, b) => a + b, 0)
   const budget = pageWidth - fixedMargins
 
@@ -67,13 +78,13 @@ export function paginate(staves: StaffSpec[], pageWidth: number): PagedSystem[] 
 
     // Verify against a real build, and step until the boundary is exact: shrink while it overflows,
     // grow while the next measure still clears. Both loops are bounded; the estimate starts close.
-    let layout = probe(staves, { start, end })
+    let layout = probe(staves, { start, end }, spacing, restateTimeSig)
     for (let i = 0; i < MAX_ADJUST_STEPS && end > start + 1 && layout.totalWidth > pageWidth; i++) {
       end--
-      layout = probe(staves, { start, end })
+      layout = probe(staves, { start, end }, spacing, restateTimeSig)
     }
     for (let i = 0; i < MAX_ADJUST_STEPS && end < total; i++) {
-      const wider = probe(staves, { start, end: end + 1 })
+      const wider = probe(staves, { start, end: end + 1 }, spacing, restateTimeSig)
       if (wider.totalWidth > pageWidth) break
       end++
       layout = wider
@@ -81,12 +92,12 @@ export function paginate(staves: StaffSpec[], pageWidth: number): PagedSystem[] 
 
     // The last system keeps its natural width unless it is full enough to look deliberate.
     const isLast = end >= total
-    const justify = !isLast || layout.totalWidth >= pageWidth * LAST_SYSTEM_JUSTIFY_THRESHOLD
+    const justify = !isLast || layout.totalWidth >= pageWidth * lastFill
     systems.push({
       start,
       end,
       layout: justify
-        ? buildSystemLayout(staves.map(st => sliceStaffSpec(st, { start, end })), { targetWidth: pageWidth })
+        ? buildSystemLayout(staves.map(st => sliceStaffSpec(st, { start, end }, { restateTimeSig })), { targetWidth: pageWidth, spacing })
         : layout,
     })
     start = end

@@ -198,6 +198,17 @@ export function minWidthOf(perPartExtents: ColumnExtent[][]): number {
   return merged[0].accLeft + rods(merged).reduce((a, b) => a + b, 0)
 }
 
+/**
+ * Total natural spring length of a measure, in quarter-note units: a bar of four quarters is 4, a
+ * whole note ≈ 2.3, eight eighths ≈ 5.3. It is the same sublinear curve the solver distributes
+ * width by, so a measure sized from it gives every note the room its duration "wants" — the basis
+ * of duration-driven spacing (MuseScore, LilyPond) as opposed to sizing from collisions alone.
+ */
+export function springSum(perPartExtents: ColumnExtent[][], capacity: Rational): number {
+  const merged = mergeExtents(perPartExtents)
+  return springs(merged, capacity).reduce((a, b) => a + b, 0)
+}
+
 /** Look up a column's x offset by exact onset. */
 export function columnIndex(columns: Column[]): Map<string, number> {
   const idx = new Map<string, number>()

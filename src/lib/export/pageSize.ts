@@ -2,10 +2,8 @@
  * Paper sizes for page mode and printing.
  *
  * Page mode is fluid by default — the engraved width follows the score pane, so measures re-flow
- * as the window resizes. That is pleasant to edit in but useless to print from: the same score
- * would break onto different systems depending on how wide the window happened to be. Choosing a
- * paper size pins the engraved width to a real sheet instead, which makes page mode WYSIWYG and
- * makes a PDF reproducible.
+ * as the window resizes. A paper size pins it to a real sheet instead. PDF export uses the paper
+ * size too, but engraves its own pages (lib/export/engrave) rather than printing page mode.
  *
  * Dimensions are CSS pixels at 96dpi, the unit `@page` and the print pipeline both work in.
  */
@@ -20,7 +18,7 @@ export interface PageSize {
   cssSize: string
 }
 
-/** Printer margin on every edge, in CSS px (0.5in at 96dpi). Must match `@page margin` in index.css. */
+/** Page mode's sheet margin on every edge, in CSS px (0.5in at 96dpi). Printing does not use it: the print engraver draws MuseScore-style margins of its own (lib/export/engrave/profile.ts). */
 export const PAGE_MARGIN_PX = 48
 
 export const PAGE_SIZES: Record<PageSizeId, PageSize> = {

@@ -178,50 +178,45 @@ body {
 /*
  * Print / PDF export.
  *
- * Page mode already lays the score out as one `[data-score-page]` sheet per system, so printing is
- * a matter of stripping the app chrome and letting the browser flow those sheets onto paper. The
- * sheets keep their padding (the engraved width is computed to sit inside it — see PAGE_INSET_X)
- * but lose their screen styling: on paper a page is white, square-cornered and unshadowed.
- *
- * `break-inside: avoid` is what stops a system being sliced in half by a page break. There is no
- * vertical page model in the layout engine — pagination is width-only — so the browser is left to
- * decide how many systems fit down the sheet, which is exactly the job it is good at.
+ * Printing does not reuse the editor's layout. The print engraver (src/lib/export/engrave) draws
+ * finished pages of sheet music as SVG, `PrintDocument` mounts them under <body> only while the
+ * print dialog is open, and this stylesheet swaps the app out for them: each sheet is exactly one
+ * paper page (`@page` margin is 0 — the engraver draws its own margins), and nothing else prints.
  */
-@media print {
-  /* Anything the app draws around the score. */
-  [data-print-hide] {
-    display: none !important;
-  }
+[data-print-only] {
+  display: none;
+}
 
+@media print {
   html,
   body {
     background: #fff !important;
-    /* Scroll containers clip their overflow when printed; release them so every page is emitted. */
     height: auto !important;
     overflow: visible !important;
-  }
-
-  [data-print-root],
-  [data-print-root] * {
-    overflow: visible !important;
-  }
-
-  [data-print-root] {
+    margin: 0 !important;
     padding: 0 !important;
-    height: auto !important;
   }
 
-  [data-score-page] {
-    break-inside: avoid;
-    page-break-inside: avoid;   /* legacy spelling, still needed by Safari */
-    background: #fff !important;
-    box-shadow: none !important;
-    border-radius: 0 !important;
-    margin: 0 auto !important;
+  body > :not([data-print-only]) {
+    display: none !important;
   }
 
-  /* The staff cards inside a page carry their own screen background. */
-  [data-score-page] * {
-    box-shadow: none !important;
+  [data-print-only] {
+    display: block;
+  }
+
+  [data-print-page] {
+    overflow: hidden;
+    break-after: page;
+    page-break-after: always;   /* legacy spelling, still needed by Safari */
+  }
+
+  [data-print-page]:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  [data-print-page] > svg {
+    display: block;
   }
 }

@@ -37,6 +37,7 @@ function sys(onsetsAtX: Array<[onset: number, x: number]>): SystemLayout {
     usableWidths: [160],
     measureX: [0],
     totalWidth: 220,
+    notePad: 24,
     columns: [{
       capacity: r(4),
       minWidth: 0,

@@ -13,9 +13,10 @@
  *
  * Every page is one SVG drawn in editor-sized "virtual" px and scaled by `PRINT_SCALE`.
  */
-import type { Score } from '../../../types/score'
+import type { Part, Score } from '../../../types/score'
 import { INSTRUMENT_DB } from '../../instruments'
-import { buildSystemLayout, sliceStaffSpec, withGlyphScale, type StaffSpec, type SystemLayout } from '../../vexflow/renderer'
+import { buildSystemLayout, EDITOR_SYSTEM_X0, headCenterOffset, sliceStaffSpec, withGlyphScale, type StaffSpec } from '../../vexflow/renderer'
+import { deriveBeatAnchors, surfaceFromLayout } from '../../annotations/beatAnchor'
 import { paginate, type PagedSystem } from '../../vexflow/pagination'
 import { staffGroupsFor, type StaffGroup } from '../../vexflow/staffSpecs'
 import type { PageSizeId } from '../pageSize'
@@ -48,10 +49,18 @@ export function printableName(name: string): string {
 /** The abbreviated name for systems after the first. */
 export function shortNameFor(group: StaffGroup): string {
   const cfg = INSTRUMENT_DB[group.instrument]
-  if (cfg?.shortName && (group.type === 'grand' || group.name === cfg.displayName)) return cfg.shortName
-  // A renamed part: abbreviate what the user called it.
-  const word = group.name.trim().split(/\s+/)[0] ?? ''
-  return word.length <= 4 ? word : `${word.slice(0, 3)}.`
+  const name = group.name.trim()
+  if (cfg?.shortName) {
+    if (group.type === 'grand' || name === cfg.displayName) return cfg.shortName
+    // "Violin II", "Trumpet in Bb 2": the instrument's abbreviation plus whatever was appended.
+    if (name.startsWith(cfg.displayName)) return `${cfg.shortName} ${name.slice(cfg.displayName.length).trim()}`
+  }
+  // A renamed part: abbreviate its first word, keeping a trailing number ("Fiddle 2" → "Fid. 2").
+  const words = name.split(/\s+/)
+  const first = words[0] ?? ''
+  const abbr = first.length <= 4 ? first : `${first.slice(0, 3)}.`
+  const tail = words.length > 1 && /^([IVX]+|\d+)$/.test(words[words.length - 1]) ? ` ${words[words.length - 1]}` : ''
+  return abbr + tail
 }
 
 let measureCanvas: HTMLCanvasElement | null = null
@@ -83,15 +92,35 @@ function breakSystems(specs: StaffSpec[], firstWidth: number, restWidth: number)
 }
 
 export function engraveScore(score: Score, opts: EngraveOptions): PrintPage[] {
-  // Hand-placed marks were positioned against the editor's own (scroll-mode) layout — measured with
-  // the editor's glyph size, so before the print glyph scale takes effect.
-  const editorLayout = buildSystemLayout(staffGroupsFor(score, opts.transposed).flatMap(g => g.staves.map(s => s.spec)))
   // Glyphs at true engraving size for the whole run — layout measures them, so it must see the
-  // same size the drawing does.
-  return withGlyphScale(PRINT_GLYPH_SCALE, () => engravePages(score, opts, editorLayout))
+  // same size the drawing does. Beat anchors for older marks are derived first, at editor size.
+  const anchored = withEditorBeatAnchors(score, opts.transposed)
+  return withGlyphScale(PRINT_GLYPH_SCALE, () => engravePages(anchored, opts))
 }
 
-function engravePages(score: Score, opts: EngraveOptions, editorLayout: SystemLayout): PrintPage[] {
+/**
+ * Hand-placed marks that predate beat anchors only know their px offset in the editor's scroll
+ * layout. Resolve those to beats against that layout — at the editor's glyph size — so print can
+ * place them on its own columns. Marks that already carry anchors are untouched.
+ */
+export function withEditorBeatAnchors(score: Score, transposed: boolean): Score {
+  const groups = staffGroupsFor(score, transposed)
+  const editorLayout = buildSystemLayout(groups.flatMap(g => g.staves.map(s => s.spec)))
+  const head = headCenterOffset()
+  const byPart = new Map<string, Part>()
+  for (const g of groups) {
+    for (const st of g.staves) {
+      const anns = st.part.annotations
+      if (!anns?.length) continue
+      const surface = surfaceFromLayout(st.spec.measures, 0, editorLayout, EDITOR_SYSTEM_X0, head)
+      const derived = deriveBeatAnchors(anns, surface)
+      if (derived !== anns) byPart.set(st.part.id, { ...st.part, annotations: derived })
+    }
+  }
+  return byPart.size ? { ...score, parts: score.parts.map(p => byPart.get(p.id) ?? p) } : score
+}
+
+function engravePages(score: Score, opts: EngraveOptions): PrintPage[] {
   const measure = opts.measureText ?? canvasMeasure
   const paper = PAPER_MM[opts.pageSize]
   const pageW = mm(paper.w)
@@ -127,7 +156,6 @@ function engravePages(score: Score, opts: EngraveOptions, editorLayout: SystemLa
       labels: first ? fullNames : shortNames,
       measureNumber: !first,
       isLast: i === systems.length - 1,
-      editorLayout,
     })
   })
 

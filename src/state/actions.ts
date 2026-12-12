@@ -1,4 +1,4 @@
-import type { Score, Note, Rest, NoteEvent, TimeSig, KeySig, Clef, Tie, TieCurveOverride, Pitch, VoiceNumber, Annotation, AnnotationAnchor, TextAnnotationStyle, NoteArticulation, ArticulationType } from '../types/score'
+import type { Score, Note, Rest, NoteEvent, TimeSig, KeySig, Clef, Tie, TieCurveOverride, Pitch, VoiceNumber, Annotation, AnnotationAnchor, LineAnnotation, TextAnnotationStyle, NoteArticulation, ArticulationType } from '../types/score'
 
 export type ScoreAction =
   | { type: 'ADD_NOTE'; partId: string; measureId: string; note: Note }
@@ -70,8 +70,9 @@ export type ScoreAction =
   // Free-floating expressive marks placed with the Annotations tool (dynamics/ornaments/symbols/text).
   | { type: 'ADD_ANNOTATION'; partId: string; annotation: Annotation }
   | { type: 'MOVE_ANNOTATION'; partId: string; id: string; anchor: AnnotationAnchor }
-  | { type: 'STRETCH_ANNOTATION'; partId: string; id: string; endDX: number; endDY: number }
+  | { type: 'STRETCH_ANNOTATION'; partId: string; id: string; endDX: number; endDY: number; endAt?: LineAnnotation['endAt'] }
   | { type: 'SCALE_ANNOTATION'; partId: string; id: string; scaleX: number; scaleY: number }
+  | { type: 'SET_HAIRPIN_OPENING'; partId: string; id: string; opening: number }
   | { type: 'UPDATE_TEXT_ANNOTATION'; partId: string; id: string; text?: string; style?: TextAnnotationStyle }
   | { type: 'DELETE_ANNOTATION'; partId: string; id: string }
   // Replace the entire score — opening a .aria file. Goes through the normal history stack so

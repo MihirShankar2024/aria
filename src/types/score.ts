@@ -154,6 +154,23 @@ export interface AnnotationAnchor {
   auto?: boolean
   eventId?: string    // note/rest this mark attaches to (its x + note extent drive placement)
   pitchId?: string    // specific notehead within a chord (e.g. a gliss start head)
+  // Rhythmic position of the mark within its measure (see BeatAt). The same measure is laid out at
+  // different widths in scroll mode, page mode and print, so a px `dx` lands on different beats in
+  // each; `at` is what every layout resolves the mark from. `dx` is still written (the position in
+  // the layout it was placed in) for older readers. Absent on marks made before this existed —
+  // those are derived from the scroll layout, where dx was measured (lib/annotations/beatAnchor).
+  at?: BeatAt
+}
+
+/**
+ * Where a mark sits rhythmically: `beat` in quarter notes from the measure start, interpolated
+ * between the measure's note columns, plus `off`, a px offset (editor px = 1/14 staff space) used
+ * only outside the notes — over the clef or signatures, or past the last note. At a note column a
+ * mark is exactly over that note in every layout.
+ */
+export interface BeatAt {
+  beat: number
+  off: number
 }
 
 /** A glyph mark drawn with one or more Bravura/SMuFL codepoints (dynamics, ornaments, single symbols). */
@@ -184,6 +201,12 @@ export interface LineAnnotation {
   // When set alongside anchor.auto, both endpoints are resolved from note geometry at render time.
   endEventId?: string
   endPitchId?: string
+  // Rhythmic position of the end: `measures` after the anchor measure, at `beat`/`off` (see BeatAt).
+  // Lets a line cross barlines and system breaks in any layout. Derived for older marks.
+  endAt?: BeatAt & { measures: number }
+  // Hairpins only: full mouth height in editor px (set by the box drag when placing, or the opening
+  // handle). Absent = the standard opening (2 × HAIRPIN_HALF_OPENING).
+  opening?: number
 }
 
 export interface TextAnnotationStyle {

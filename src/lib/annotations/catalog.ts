@@ -1,4 +1,5 @@
 import type { LineAnnotationType, TextAnnotationStyle } from '../../types/score'
+import { BAR_GLYPH_SCALE } from './barGlyph'
 
 /**
  * Single source of truth for the Annotations panel. Every glyph is a real SMuFL codepoint
@@ -127,8 +128,9 @@ export const ANNOTATION_CATALOG: CatalogCategory[] = [
       line('sym.ending1', '1st ending', 'ending1', '⎐1'),
       line('sym.ending2', '2nd ending', 'ending2', '⎐2'),
       line('sym.pedalBracket', 'Pedal bracket', 'pedalBracket', '⌐⌐'),
-      glyph('sym.repeatBegin', 'Repeat begin', 0xe040), // repeatLeft
-      glyph('sym.repeatEnd', 'Repeat end', 0xe041),     // repeatRight
+      // Repeat signs default to the staff height and snap to their barline (lib/annotations/barGlyph).
+      glyph('sym.repeatBegin', 'Repeat begin', 0xe040, BAR_GLYPH_SCALE), // repeatLeft
+      glyph('sym.repeatEnd', 'Repeat end', 0xe041, BAR_GLYPH_SCALE),     // repeatRight
       glyph('sym.simile', 'Simile', 0xe500),            // repeat1Bar
       glyph('sym.segno', 'Segno', 0xe047),
       glyph('sym.coda', 'Coda', 0xe048),

@@ -49,3 +49,12 @@ directly — always go through a `*.current` ref.
 - **Cause:** page mode re-derives per-system slices (`sliceStaffSpec`) during render, so every parent re-render handed the canvases new `measures` arrays → new `layout` → the canvas's selection-contribution effect re-fired → `setSelectedNoteIds(new Set)` on the parent → loop.
 - **Rules:** (1) any child→parent state callback driven by an effect must bail when the value is unchanged (compare by content — a freshly built Set/array is never reference-equal); (2) props derived per render (slices, spreads like `{...part, measures}`) must be memoized before they feed an effect dependency list.
 - **Second bug found the same way:** contributions keyed by `partId` collided when page mode renders the same part once per system — later (empty) pages clobbered the dragged page's hits. Any per-canvas registry key must include the system index.
+
+## Window drag listeners: attach in the handler, not an effect (2026-12-11)
+- A drag that starts with `setState` and registers window `mousemove`/`mouseup` in a `useEffect` misses
+  a fast press-drag-release: the release lands before React commits and the effect runs. Attach the
+  listeners synchronously in the mousedown path (see `useAnnotationPlacingDrag`), detach on release.
+
+## VexFlow note-start offset is never 0 (2026-12-11)
+- Every stave has a decor spec and `getNoteStartX()` includes stave padding, so "bar opens with a
+  clef/signature" must be `offset > probeNoteStartOffset({})`, not `offset > 0`.

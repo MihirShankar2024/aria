@@ -21,10 +21,11 @@ import {
 } from 'vexflow'
 import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, GlyphOffset, VoiceNumber, Tuplet as TupletDef, ArticulationType } from '../../types/score'
 import { measureCapacity, measureCapacityR, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeatsR, displayTupletRatio } from '../beats'
-import { type Rational, r as rat, add as radd, key as rkey } from '../rational'
+import { type Rational, r as rat, add as radd, key as rkey, toFloat } from '../rational'
 import { newPitchId } from '../pitch'
 import { samePitch } from '../ties'
 import { computeCurvePlacement } from './curvePlacement'
+import { BEGIN_REPEAT_ROOM } from '../annotations/barGlyph'
 import { buildColumns, minWidthOf, columnIndex, springSum, type ColumnExtent, type MeasureColumns } from './columns'
 
 const NOTE_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B']
@@ -119,6 +120,8 @@ const STAVE_OPTIONS = { spacingBetweenLinesPx: 14 }
 /** The editor's staff space (distance between staff lines), px. */
 export const STAFF_SPACE_PX = STAVE_OPTIONS.spacingBetweenLinesPx
 const LEFT_MARGIN = 10
+/** x of a system's first measure in the editor's canvases (renderStaff / renderGrandStaff). */
+export const EDITOR_SYSTEM_X0 = LEFT_MARGIN
 const RIGHT_MARGIN = 10
 const NOTE_PAD = 24
 const FIRST_MEASURE_ALLOWANCE = 130  // clef + key sig (up to 7 acc) + time sig
@@ -156,6 +159,11 @@ export interface SpacingProfile {
   /** Reserve the generous fixed signature allowance (editor) instead of only what is measured. */
   decorAllowance: boolean
   /**
+   * Measure glyph extents with notes already beamed, as drawn — so beamed eighths are not sized for
+   * flags they never show. Off for the editor (its layout predates this and must not change).
+   */
+  beamAwareExtents: boolean
+  /**
    * Duration-driven spacing: px per unit of the columns' sublinear spring sum (a quarter note = 1
    * unit, see `springSum`). 0 disables it, leaving width to the collision floor and `minNoteArea`.
    */
@@ -172,6 +180,7 @@ export const EDITOR_SPACING: SpacingProfile = Object.freeze({
   notePad: NOTE_PAD,
   postDecorPad: POST_DECOR_PAD,
   decorAllowance: true,
+  beamAwareExtents: false,
   durationUnit: 0,
 })
 
@@ -205,6 +214,33 @@ function noteheadCenterX(vn: StaveNote): number {
   } catch {
     return vn.getAbsoluteX()
   }
+}
+
+/**
+ * How far right of its rhythmic column a notehead's centre is drawn, px. Column offsets
+ * (`MeasureColumns.columns[].dx`) place a note's tick context; the head's visual centre sits half a
+ * notehead further on. That half-width scales with the glyph size, so it differs between the editor
+ * and print — and a mark anchored to a column must add the CURRENT layout's value to land on the
+ * head. Measured once per glyph size.
+ */
+const headOffsetCache = new Map<number, number>()
+export function headCenterOffset(): number {
+  const key = MetricsDefaults.fontSize as number
+  const cached = headOffsetCache.get(key)
+  if (cached !== undefined) return cached
+  let offset = 0
+  try {
+    const stave = new Stave(0, 0, PROBE_WIDTH, STAVE_OPTIONS)
+    const note = new StaveNote({ keys: ['b/4'], duration: 'q' })
+    note.setStave(stave)
+    const voice = new Voice({ numBeats: 1, beatValue: 4 }).addTickables([note])
+    new Formatter().joinVoices([voice]).format([voice], 200)
+    note.getTickContext().setX(0)
+    // The glyph's own centre — what a user lines a mark up with — not `notePx`, which is padded.
+    offset = note.getAbsoluteX() + note.getGlyphWidth() / 2 - stave.getNoteStartX()
+  } catch { /* metrics unavailable: marks fall back to the column itself */ }
+  headOffsetCache.set(key, offset)
+  return offset
 }
 
 // Per-notehead anchor x for every pitch of a chord, aligned 1:1 with getYs().
@@ -243,11 +279,15 @@ function noteExtents(vn: StaveNote): { accLeft: number; rightExt: number } {
  * layout matches what the draw pass will produce — the rods computed here decide the column
  * positions the draw pass then pins notes to, so the two must agree.
  */
-function extentsOf(built: BuiltMeasure, clef: Clef): ColumnExtent[] {
+function extentsOf(built: BuiltMeasure, clef: Clef, beamAware = false): ColumnExtent[] {
   if (built.realNotes.length === 0) return []
   try {
     const probe = new Stave(0, 0, PROBE_WIDTH, STAVE_OPTIONS)
     probe.addClef(clef)
+    // A flagged stem-up note measures a whole glyph wider than a beamed one (the flag), but beamed
+    // notes draw no flag. Beaming here exactly as `formatDrawCollect` does keeps the collision
+    // floor honest; otherwise runs of eighths and sixteenths are sized for flags that never print.
+    if (beamAware) beamLikeDrawPass(built)
     built.voices.forEach(v => {
       v.getTickables().forEach(t => t.setStave(probe))
       new Formatter().joinVoices([v]).format([v], PROBE_WIDTH)
@@ -260,6 +300,16 @@ function extentsOf(built: BuiltMeasure, clef: Clef): ColumnExtent[] {
     const { accLeft, rightExt } = noteExtents(vn)
     return { onset: built.onsets[i], accLeft, rightExt }
   })
+}
+
+/** Generate a built measure's beams the same way the draw pass does (per voice, per segment). */
+function beamLikeDrawPass(built: BuiltMeasure): void {
+  const multi = built.voices.length > 1
+  built.voiceBeamGroups.forEach((segments, vi) =>
+    segments.forEach(seg =>
+      Beam.generateBeams(seg, multi ? { stemDirection: built.voiceNumbers[vi] === 1 ? Stem.UP : Stem.DOWN } : undefined),
+    ),
+  )
 }
 
 /**
@@ -402,6 +452,23 @@ export interface StaffSpec {
    * editor's behaviour — restates everything.
    */
   carriedTimeSig?: TimeSig
+  /**
+   * Courtesy signatures at the END of the last measure, announcing a key or meter change that
+   * begins the next system (engraving convention). Set by `sliceStaffSpec` in print mode only.
+   */
+  courtesy?: CourtesySpec
+  /**
+   * Ids of measures carrying a begin-repeat sign. When such a measure opens with a clef or
+   * signature, the layout makes room for the repeat between them and the notes (engraving
+   * convention), instead of letting it sit on top of the signature.
+   */
+  repeatBeginIds?: ReadonlySet<string>
+}
+
+/** Key and/or time signature printed at a system's end, ahead of a change on the next line. */
+export interface CourtesySpec {
+  keySig?: { key: string; cancel: string }
+  timeSig?: string
 }
 
 /** A half-open measure-index range: `[start, end)`. */
@@ -434,7 +501,35 @@ export function sliceStaffSpec(spec: StaffSpec, range: MeasureRange, opts: { res
     keySig: effectiveKeySigAt(spec.measures, start, spec.keySig),
     timeSig: effectiveTimeSigAt(spec.measures, start, spec.timeSig),
     carriedTimeSig,
+    courtesy: opts.restateTimeSig === false ? courtesyAt(spec, range.end) : undefined,
   }
+}
+
+/** Courtesy signatures for a system ending just before measure `end`, if `end` changes key/meter. */
+function courtesyAt(spec: StaffSpec, end: number): CourtesySpec | undefined {
+  if (end <= 0 || end >= spec.measures.length) return undefined
+  const nextKey = effectiveKeySigAt(spec.measures, end, spec.keySig)
+  const lastKey = effectiveKeySigAt(spec.measures, end - 1, spec.keySig)
+  const nextTs = effectiveTimeSigAt(spec.measures, end, spec.timeSig)
+  const lastTs = effectiveTimeSigAt(spec.measures, end - 1, spec.timeSig)
+  const out: CourtesySpec = {}
+  if (nextKey.fifths !== lastKey.fifths) out.keySig = { key: fifthsToVexKey(nextKey.fifths), cancel: fifthsToVexKey(lastKey.fifths) }
+  if (nextTs.beats !== lastTs.beats || nextTs.beatType !== lastTs.beatType) out.timeSig = `${nextTs.beats}/${nextTs.beatType}`
+  return out.keySig || out.timeSig ? out : undefined
+}
+
+/** Apply courtesy signatures to the end of a stave. The only place end signatures are added. */
+function applyCourtesy(stave: Stave, c: CourtesySpec): void {
+  if (c.keySig) stave.setEndKeySignature(c.keySig.key, c.keySig.cancel)
+  if (c.timeSig) stave.setEndTimeSignature(c.timeSig)
+}
+
+/** How much a stave's note area shrinks at its end when courtesy signatures are added, px. */
+function probeCourtesyWidth(c: CourtesySpec): number {
+  const plain = new Stave(0, 0, PROBE_WIDTH, STAVE_OPTIONS).getNoteEndX()
+  const withEnd = new Stave(0, 0, PROBE_WIDTH, STAVE_OPTIONS)
+  applyCourtesy(withEnd, c)
+  return Math.max(0, plain - withEnd.getNoteEndX())
 }
 
 export interface BuildSystemLayoutOptions {
@@ -513,7 +608,7 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
       isGrand: !!st.isGrand,
       effTs,
       effKs,
-      extents: built.map(b => extentsOf(b, st.clef)),
+      extents: built.map(b => extentsOf(b, st.clef, sp.beamAwareExtents)),
       capacities: built.map(b => b.capacity),
       decorSpecs: decorSpecsFor(effKs, effTs, st.clef, st.carriedTimeSig),
     }
@@ -564,6 +659,18 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
     return sp.notePad + Math.max(allowance, noteStartOffsets[i] + sp.postDecorPad)
   })
 
+  // A begin repeat in a measure that opens with signatures goes after them: widen that measure's
+  // signature area by the repeat's width (its notes start that much later; the note area is kept).
+  // Every measure has a note-start offset (VexFlow's stave padding); "opens with signatures" means
+  // more than a bare stave's.
+  const bareOffset = probeNoteStartOffset({}, PROBE_WIDTH)
+  for (let i = 0; i < measureCount; i++) {
+    if (noteStartOffsets[i] <= bareOffset + 1) continue
+    if (!staves.some(st => { const id = st.measures[i]?.id; return id !== undefined && st.repeatBeginIds?.has(id) })) continue
+    noteStartOffsets[i] += BEGIN_REPEAT_ROOM
+    overheads[i] += BEGIN_REPEAT_ROOM
+  }
+
   // Page mode: the system must end on the page's right edge, so the note areas — the only elastic
   // part; signatures and padding are fixed cost — absorb the difference.
   if (opts.targetWidth !== undefined) {
@@ -582,6 +689,19 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
     })
   }
 
+  // Courtesy signatures sit after the last measure's notes: the stave grows by their width, and
+  // its note area stays exactly as wide as it would have been without them.
+  const courtesyWidth = Math.max(0, ...staves.map(st => (st.courtesy ? probeCourtesyWidth(st.courtesy) : 0)))
+  if (courtesyWidth > 0) overheads[measureCount - 1] += courtesyWidth
+  if (courtesyWidth > 0 && opts.targetWidth !== undefined) {
+    // Justification already ran on the old overhead; give the courtesy room back from the note
+    // areas, never below their collision floors.
+    noteAreaWidths = fitWidths(noteAreaWidths, mins.map(Math.ceil), noteAreaWidths.reduce((a, b) => a + b, 0) - courtesyWidth)
+      .map(Math.round)
+    const total = LEFT_MARGIN + RIGHT_MARGIN + overheads.reduce((a, b) => a + b, 0) + noteAreaWidths.reduce((a, b) => a + b, 0)
+    noteAreaWidths[noteAreaWidths.length - 1] += opts.targetWidth - total   // absorb rounding
+  }
+
   const staveWidths = noteAreaWidths.map((w, i) => w + overheads[i])
 
   // Measure the note area the same way the draw pass will, rather than assuming the end inset.
@@ -590,7 +710,8 @@ export function buildSystemLayout(staves: StaffSpec[], opts: BuildSystemLayoutOp
   const usableWidths = staveWidths.map((width, i) => {
     const probe = new Stave(0, 0, width, STAVE_OPTIONS)
     probe.setNoteStartX(noteStartOffsets[i])
-    return Math.max(probe.getNoteEndX() - probe.getNoteStartX() - sp.notePad, 1)
+    const courtesy = i === measureCount - 1 ? courtesyWidth : 0
+    return Math.max(probe.getNoteEndX() - probe.getNoteStartX() - sp.notePad - courtesy, 1)
   })
 
   // Cause B, step 2: solve each measure's shared rhythmic grid into its final note area.
@@ -1003,6 +1124,7 @@ function formatDrawCollect(
   },
   previewIds?: Set<string>,
   notePad: number = NOTE_PAD,
+  centerMeasureRests = false,
 ): void {
   const { voices, voiceBeamGroups, voiceNumbers, realNotes, events, tuplets } = built
   if (voices.length === 0) return
@@ -1019,6 +1141,12 @@ function formatDrawCollect(
   // a one-voice staff disagree with a two-voice staff playing the same rhythm.
   voices.forEach(v => new Formatter().joinVoices([v]).format([v], targetWidth))
   applyColumnLayout(built, table)
+  // A bar holding nothing but one rest is a measure rest: engravers centre it in the bar.
+  if (centerMeasureRests && voices.length === 1 && events.length === 1 && events[0].type === 'rest') {
+    const vn = realNotes[0]
+    const w = vn.getWidth()
+    vn.getTickContext().setX(Math.max(0, (noteAreaWidth - w) / 2))
+  }
 
   // Beam per segment so beams never cross a tuplet boundary (segments are split there).
   const beams = voiceBeamGroups.flatMap((segments, vi) =>
@@ -1075,6 +1203,8 @@ function formatDrawCollect(
       stemTopY,
       stemBottomY,
       measureIndex: idx,
+      onset: built.onsets[k] ? toFloat(built.onsets[k]) : undefined,
+      headCx: ev.type === 'note' ? noteHeadXs(vn, ax)[0] + vn.getGlyphWidth() / 2 : undefined,
     })
     if (ev.type === 'note') {
       collectGlyphGeometry(vn, ev, out.glyphGeometry)
@@ -1111,6 +1241,8 @@ export interface NoteGeometry {
   stemTopY: number     // top of the stem (above the heads for a stem-up note) — for mark placement
   stemBottomY: number  // bottom of the stem
   measureIndex: number
+  onset?: number       // quarter-beats from the measure start (rhythmic column of this event)
+  headCx?: number      // visual centre x of the (first) notehead glyph — what marks line up with
 }
 
 export interface TempoMarkGeometry {
@@ -1179,6 +1311,9 @@ export interface RenderScoreOptions {
   systemLayout?: SystemLayout
   // Event/tie ids the AI proposed this turn (staged): drawn violet as an optimistic preview.
   previewIds?: Set<string>
+  /** Page mode: the whole part's events (display space), so ties crossing this system's edge are
+   *  drawn as half-curves instead of vanishing. See DrawStaffOptions.partialTiesFrom. */
+  partialTiesFrom?: NoteEvent[]
 }
 
 export function renderStaff({
@@ -1193,6 +1328,7 @@ export function renderStaff({
   tempoChanges = [],
   systemLayout,
   previewIds,
+  partialTiesFrom,
 }: RenderScoreOptions): StaffLayout {
   container.innerHTML = ''
   const renderer = new Renderer(container as HTMLDivElement, Renderer.Backends.SVG)
@@ -1208,7 +1344,7 @@ export function renderStaff({
 
   const drawn = drawStaffInto(ctx, {
     measures, timeSig, keySig, clef, ties, staveY, x0: LEFT_MARGIN, sys,
-    initialTempo, tempoChanges, previewIds, ledgerGuides: true,
+    initialTempo, tempoChanges, previewIds, ledgerGuides: true, partialTiesFrom,
   })
 
   return {
@@ -1251,6 +1387,16 @@ export interface DrawStaffOptions {
   finalBarline?: boolean
   /** See `StaffSpec.carriedTimeSig`; must match what the system layout was built from. */
   carriedTimeSig?: TimeSig
+  /** See `StaffSpec.courtesy`; must match what the system layout was built from. */
+  courtesy?: CourtesySpec
+  /** Centre a measure's lone full-measure rest in the bar (engraving convention). Print only. */
+  centerMeasureRests?: boolean
+  /**
+   * Every event of this staff's whole part, in document order. When given, ties and slurs whose
+   * other end lies on another system are drawn as half-curves to/from the system edge instead of
+   * being dropped. Print only (the editor shows one continuous system).
+   */
+  partialTiesFrom?: NoteEvent[]
 }
 
 export interface DrawnStaff {
@@ -1331,6 +1477,7 @@ export function drawStaffInto(ctx: VexContext, o: DrawStaffOptions): DrawnStaff 
     // before `draw()`, which only re-formats when the stave has not been formatted yet.
     stave.setNoteStartX(x + noteStartOffsets[idx])
     if (o.finalBarline && idx === measures.length - 1) stave.setEndBarType(Barline.type.END)
+    if (o.courtesy && idx === measures.length - 1) applyCourtesy(stave, o.courtesy)
 
     stave.setContext(ctx).draw()
     if (o.ledgerGuides) drawLedgerGuides(ctx, stave)
@@ -1349,7 +1496,7 @@ export function drawStaffInto(ctx: VexContext, o: DrawStaffOptions): DrawnStaff 
 
     formatDrawCollect(built[idx], stave, ctx, idx, staveY, sys.usableWidths[idx], sys.columns[idx], {
       vexById, noteGeometry, glyphGeometry, intraChordConflicts,
-    }, previewIds, sys.notePad)
+    }, previewIds, sys.notePad, o.centerMeasureRests)
 
     geometry.push({ x, width: staveWidth, noteStartX: stave.getNoteStartX() })
     x += staveWidth
@@ -1357,6 +1504,7 @@ export function drawStaffInto(ctx: VexContext, o: DrawStaffOptions): DrawnStaff 
 
   // Pass 3 — draw ties/slurs.
   const tieGeometry = drawTies(ties, measures, vexById, ctx, previewIds)
+  if (o.partialTiesFrom) tieGeometry.push(...drawPartialTies(ties, measures, vexById, ctx, o.partialTiesFrom))
 
   return {
     measures: geometry,
@@ -1419,6 +1567,8 @@ export interface RenderGrandStaffOptions {
   systemLayout?: SystemLayout
   // Event/tie ids the AI proposed this turn (staged): drawn violet as an optimistic preview.
   previewIds?: Set<string>
+  /** Page mode: each staff's whole-part events, for half-ties at the system edges. */
+  partialTiesFrom?: { treble: NoteEvent[]; bass: NoteEvent[] }
 }
 
 export function renderGrandStaff({
@@ -1433,6 +1583,7 @@ export function renderGrandStaff({
   tempoChanges = [],
   systemLayout,
   previewIds,
+  partialTiesFrom,
 }: RenderGrandStaffOptions): GrandStaffLayout {
   container.innerHTML = ''
   const renderer = new Renderer(container as HTMLDivElement, Renderer.Backends.SVG)
@@ -1570,6 +1721,10 @@ export function renderGrandStaff({
   // Draw ties for both staves
   const trebleTieGeometry = drawTies(trebleTies, trebleMeasures, trebleVexById, ctx, previewIds)
   const bassTieGeometry   = drawTies(bassTies, bassMeasures, bassVexById, ctx, previewIds)
+  if (partialTiesFrom) {
+    trebleTieGeometry.push(...drawPartialTies(trebleTies, trebleMeasures, trebleVexById, ctx, partialTiesFrom.treble))
+    bassTieGeometry.push(...drawPartialTies(bassTies, bassMeasures, bassVexById, ctx, partialTiesFrom.bass))
+  }
 
   return {
     width: totalWidth,
@@ -1584,6 +1739,96 @@ export function renderGrandStaff({
     bassTies: bassTieGeometry,
     decorations: decorGeometry,
   }
+}
+
+/**
+ * Ties and slurs with exactly ONE end on this system: drawn from the note to the system's end, or
+ * from the system's start to the note, the way engravers split a curve at a line break. Tie vs.
+ * slur and the endpoint heads are resolved against the whole part (`allEvents`), since the other
+ * end is not drawn here. Ties entirely on this system are `drawTies`' job; ties with neither end
+ * here are skipped.
+ */
+function drawPartialTies(
+  ties: Tie[],
+  measures: Measure[],
+  vexById: Map<string, StaveNote>,
+  ctx: ReturnType<InstanceType<typeof Renderer>['getContext']>,
+  allEvents: NoteEvent[],
+): TieGeometry[] {
+  const out: TieGeometry[] = []
+  const order = new Map(allEvents.map((ev, i) => [ev.id, i]))
+  const byId = new Map(allEvents.map(ev => [ev.id, ev]))
+  const local = measures.flatMap(m => m.notes)
+
+  for (const tie of ties) {
+    const first = vexById.get(tie.from.note)
+    const last = vexById.get(tie.to.note)
+    if (!!first === !!last) continue
+    const fromEv = byId.get(tie.from.note)
+    const toEv = byId.get(tie.to.note)
+    if (fromEv?.type !== 'note' || toEv?.type !== 'note') continue
+    const fromIdx = fromEv.pitches.findIndex(p => p.id === tie.from.pitch)
+    const toIdx = toEv.pitches.findIndex(p => p.id === tie.to.pitch)
+    if (fromIdx < 0 || toIdx < 0) continue
+
+    try {
+      // Tie vs. slur exactly as `drawTies` decides it, but over the whole part.
+      const lo = order.get(fromEv.id) ?? 0
+      const hi = order.get(toEv.id) ?? 0
+      let interior = 0
+      for (let k = lo + 1; k < hi; k++) {
+        const ev = allEvents[k]
+        if (ev.voice === fromEv.voice && ev.type === 'note') interior++
+      }
+      const isTie = fromEv.voice === toEv.voice && interior === 0 && samePitch(fromEv.pitches[fromIdx], toEv.pitches[toIdx])
+
+      const present = (first ?? last)!
+      const idx = first ? fromIdx : toIdx
+      const staveTie = new StaveTie({
+        firstNote: first ?? null,
+        lastNote: last ?? null,
+        firstIndexes: [idx],
+        lastIndexes: [idx],
+      })
+      // The half-curve's domain: the present note, plus (for a slur) the rest of its phrase on
+      // this system, in the direction of the break.
+      const covered: StaveNote[] = []
+      const presentEv = first ? fromEv : toEv
+      const at = local.findIndex(ev => ev.id === presentEv.id)
+      const span = first ? local.slice(at) : local.slice(0, at + 1)
+      for (const ev of isTie ? [presentEv] : span) {
+        if (ev.voice !== presentEv.voice) continue
+        const vn = vexById.get(ev.id)
+        if (vn) covered.push(vn)
+      }
+      const ys = present.getYs()
+      const firstX = staveTie.getFirstX()
+      const lastX = staveTie.getLastX()
+      const { direction, cp1, cp2 } = computeCurvePlacement({
+        isTie, fromIdx: idx, toIdx: idx,
+        firstYs: ys, lastYs: ys,
+        firstX, lastX,
+        pixelSpan: Math.abs(lastX - firstX),
+        coveredNotes: covered.length ? covered : [present],
+        middleLineY: present.getStave()?.getYForLine(2) ?? ys[idx] ?? 0,
+        voiceSide: null,
+        // Only the side survives a split; endpoint nudges belonged to the whole curve.
+        override: tie.curve?.direction ? { direction: tie.curve.direction } : undefined,
+      })
+      staveTie.setDirection(direction)
+      staveTie.renderOptions.cp1 = cp1
+      staveTie.renderOptions.cp2 = cp2
+      if (last) {
+        const endAcc = noteExtents(last).accLeft
+        if (endAcc > 2) staveTie.renderOptions.lastXShift = -endAcc
+      }
+      staveTie.setContext(ctx).draw()
+      out.push({ id: tie.id, startX: firstX, startY: ys[idx] ?? 0, endX: lastX, endY: ys[idx] ?? 0, cp1, direction })
+    } catch (err) {
+      console.error('Failed to draw partial tie', tie, err)
+    }
+  }
+  return out
 }
 
 function drawTies(

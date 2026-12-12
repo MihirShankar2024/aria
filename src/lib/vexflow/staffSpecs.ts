@@ -27,6 +27,12 @@ export interface StaffGroup {
   name: string
 }
 
+/** Ids of the part's measures that carry a begin-repeat sign (see StaffSpec.repeatBeginIds). */
+function repeatBeginIds(part: Part): ReadonlySet<string> | undefined {
+  const ids = (part.annotations ?? []).filter(a => a.kind === 'glyph' && a.symbolId === 'sym.repeatBegin').map(a => a.anchor.measureId)
+  return ids.length ? new Set(ids) : undefined
+}
+
 export function staffGroupsFor(score: Score, transposed: boolean): StaffGroup[] {
   return groupParts(score.parts).map((group): StaffGroup => {
     if (group.type === 'grand') {
@@ -37,8 +43,8 @@ export function staffGroupsFor(score: Score, transposed: boolean): StaffGroup[] 
         instrument: group.treble.instrument,
         name: 'Piano',
         staves: [
-          { part: group.treble, spec: { measures: group.treble.measures, keySig: score.globalKeySig, timeSig: score.globalTimeSig, clef: 'treble', isGrand: true } },
-          { part: group.bass, spec: { measures: group.bass.measures, keySig: score.globalKeySig, timeSig: score.globalTimeSig, clef: 'bass', isGrand: true } },
+          { part: group.treble, spec: { measures: group.treble.measures, keySig: score.globalKeySig, timeSig: score.globalTimeSig, clef: 'treble', isGrand: true, repeatBeginIds: repeatBeginIds(group.treble) } },
+          { part: group.bass, spec: { measures: group.bass.measures, keySig: score.globalKeySig, timeSig: score.globalTimeSig, clef: 'bass', isGrand: true, repeatBeginIds: repeatBeginIds(group.bass) } },
         ],
       }
     }
@@ -55,6 +61,7 @@ export function staffGroupsFor(score: Score, transposed: boolean): StaffGroup[] 
           timeSig: score.globalTimeSig,
           clef: part.clef ?? 'treble',
           isGrand: false,
+          repeatBeginIds: repeatBeginIds(part),
         },
       }],
     }

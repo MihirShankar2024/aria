@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   renderGrandStaff,
+  headCenterOffset,
+  EDITOR_SYSTEM_X0,
   type GrandStaffLayout,
   type NoteGeometry,
   type TieGeometry,
@@ -26,8 +28,12 @@ import { selKey, selectionByEvent, isPitchSelected, type SelectionDrag } from '.
 import type { TimeSig, KeySig, Duration, Accidental, ArticulationType, NoteArticulation, Part, Note, NoteEvent, VoiceNumber, Pitch, Annotation } from '../../types/score'
 import { AnnotationsLayer } from './AnnotationsLayer'
 import { annotationBounds, rectHit } from '../../lib/annotations/geometry'
-import { buildAnnotation } from './annotationSpawn'
+import { surfaceFromLayout, endAtFromX, markBoundsOnSurface } from '../../lib/annotations/beatAnchor'
+import { annotationFromDrag, buildAnnotation, snapBarGlyph } from './annotationSpawn'
+import { useAnnotationPlacingDrag } from './useAnnotationPlacingDrag'
 import type { CatalogEntry } from '../../lib/annotations/catalog'
+import { landInMeasure, landingFor, isRealPointerMove, CURSOR_SLOT_INSET, type CursorLanding, type CursorRelay } from './cursorRelay'
+import { TieArcPreview, type TieSpanRelay } from './tieSpan'
 
 const EMPTY_ANNOTATIONS: Annotation[] = []
 import type { ScoreAction } from '../../state/actions'
@@ -95,6 +101,8 @@ interface KeyboardCursor {
   stave: 'treble' | 'bass'
   anchorId?: string
   atEnd?: boolean
+  /** The bar's id on `stave`, stamped by `setKeyboardCursor` (see StaffCanvas). */
+  measureId?: string
 }
 
 interface GrandStaffCanvasProps {
@@ -138,8 +146,18 @@ interface GrandStaffCanvasProps {
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
   systemLayout?: SystemLayout
+  /** Page mode: the whole treble/bass parts (this canvas draws a slice), for ties and line marks
+   *  crossing the system's edge. */
+  fullTrebleMeasures?: Part['measures']
+  fullBassMeasures?: Part['measures']
+  /** Whole-part index of the first measure drawn (page mode); 0 in scroll mode. */
+  measureOffset?: number
   /** Page view: this canvas is one system on a page, so it never scrolls horizontally. */
   pageMode?: boolean
+  /** Page view: carries the keyboard cursor to and from the canvases drawing the other systems. */
+  cursorRelay?: CursorRelay
+  /** Page view: carries a tie/slur drag that leaves the system it started on. */
+  tieSpanRelay?: TieSpanRelay
   scrollSync?: ScrollSync
   pendingRestIds?: Set<string>
   isSelectMode?: boolean
@@ -198,8 +216,13 @@ export function GrandStaffCanvas({
   initialTempo,
   tempoChanges = [],
   systemLayout,
+  fullTrebleMeasures,
+  fullBassMeasures,
+  measureOffset = 0,
   scrollSync,
   pageMode = false,
+  cursorRelay,
+  tieSpanRelay,
   pendingRestIds,
   isSelectMode = false,
   selectedNoteIds,
@@ -224,6 +247,8 @@ export function GrandStaffCanvas({
   const [layout, setLayout] = useState<GrandStaffLayout | null>(null)
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null)
   const [tieDrag, setTieDrag] = useState<TieDrag | null>(null)
+  // Page view: a tie drag that started on another system, now over this one (see StaffCanvas).
+  const [spanAim, setSpanAim] = useState<{ x: number; y: number; lock: { noteId: string; pitchId: string; x: number; y: number } | null } | null>(null)
   const [slurEdit, setSlurEdit] = useState<SlurEdit | null>(null)
   const [glyphEdit, setGlyphEdit] = useState<GlyphEdit | null>(null)
   const [hoverMeasure, setHoverMeasure] = useState<number | null>(null)
@@ -273,6 +298,14 @@ export function GrandStaffCanvas({
   bassMeasuresRef.current = bassPart.measures
   const timeSigRef = useRef(timeSig)
   timeSigRef.current = timeSig
+  const fullTrebleMeasuresRef = useRef(fullTrebleMeasures)
+  useEffect(() => { fullTrebleMeasuresRef.current = fullTrebleMeasures }, [fullTrebleMeasures])
+  const fullBassMeasuresRef = useRef(fullBassMeasures)
+  useEffect(() => { fullBassMeasuresRef.current = fullBassMeasures }, [fullBassMeasures])
+  const measureOffsetRef = useRef(measureOffset)
+  useEffect(() => { measureOffsetRef.current = measureOffset }, [measureOffset])
+  const cursorRelayRef = useRef(cursorRelay)
+  useEffect(() => { cursorRelayRef.current = cursorRelay }, [cursorRelay])
 
   const markingRef = useRef(false)
   const markedRef = useRef<Set<string>>(new Set())  // synchronous mirror of markedIds
@@ -286,6 +319,52 @@ export function GrandStaffCanvas({
   // Stave+measure briefly flashed red when a paste is rejected for overflowing the bar.
   const [failFlash, setFailFlash] = useState<{ stave: 'treble' | 'bass'; measureIndex: number } | null>(null)
   const failTimerRef = useRef<number | null>(null)
+
+  // Page mode: whole-part events so ties crossing this system's edge draw as half-curves. Piano is
+  // never transposed, so the stored measures are already display space.
+  const partialTiesFrom = useMemo(
+    () => (pageMode && fullTrebleMeasures && fullBassMeasures
+      ? { treble: fullTrebleMeasures.flatMap(m => m.notes), bass: fullBassMeasures.flatMap(m => m.notes) }
+      : undefined),
+    [pageMode, fullTrebleMeasures, fullBassMeasures],
+  )
+  // Each stave as a mark surface (shared columns; see StaffCanvas).
+  const trebleSurface = useMemo(
+    () => (systemLayout ? surfaceFromLayout(fullTrebleMeasures ?? treblePart.measures, measureOffset, systemLayout, EDITOR_SYSTEM_X0, headCenterOffset()) : undefined),
+    [systemLayout, fullTrebleMeasures, treblePart.measures, measureOffset],
+  )
+  const bassSurface = useMemo(
+    () => (systemLayout ? surfaceFromLayout(fullBassMeasures ?? bassPart.measures, measureOffset, systemLayout, EDITOR_SYSTEM_X0, headCenterOffset()) : undefined),
+    [systemLayout, fullBassMeasures, bassPart.measures, measureOffset],
+  )
+  const surfaceFor = (partId: string) => (partId === treblePart.id ? trebleSurface : bassSurface)
+  // Annotations: size gesture marks while placing them (see StaffCanvas). The stave is fixed at
+  // the press, so a drag that wanders onto the other stave still sizes the mark it started.
+  const placingStave = (stave: 'treble' | 'bass') => (stave === 'treble'
+    ? { part: treblePart, surface: trebleSurface, staveY: GRAND_TREBLE_Y }
+    : { part: bassPart, surface: bassSurface, staveY: GRAND_BASS_Y })
+  const placingDrag = useAnnotationPlacingDrag<'treble' | 'bass'>({
+    containerRef,
+    entry: selectedAnnotation,
+    enabled: annotationEntry && !!selectedAnnotation && !!systemLayout && !readOnly && !isSharpshooterMode,
+    tolerance: PLACE_DRAG_TOLERANCE_PX,
+    onCommit: (a, b, stave) => {
+      const { part, surface, staveY } = placingStave(stave)
+      if (!selectedAnnotation || !surface) return
+      const annotation = annotationFromDrag(selectedAnnotation, a, b, surface, staveY)
+      if (!annotation) return
+      dispatch({ type: 'ADD_ANNOTATION', partId: part.id, annotation })
+      onAnnotationSpawned?.(null)
+    },
+    onTap: (a, _stave, altKey) => { placeAt(a.x, a.y, false, altKey) },
+  })
+  const placingDraft = useMemo(() => {
+    const d = placingDrag.drag
+    if (!placingDrag.showsDraft || !d || !selectedAnnotation) return null
+    const { part, surface, staveY } = placingStave(d.ctx)
+    const ann = surface ? annotationFromDrag(selectedAnnotation, d.a, d.b, surface, staveY, 'placing-draft') : null
+    return ann ? { partId: part.id, ann } : null
+  }, [placingDrag.drag, placingDrag.showsDraft, selectedAnnotation, trebleSurface, bassSurface]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!containerRef.current) return
@@ -302,12 +381,13 @@ export function GrandStaffCanvas({
         tempoChanges,
         systemLayout,
         previewIds,
+        partialTiesFrom,
       })
       setLayout(result)
     } catch (err) {
       console.error('Grand staff render failed', err)
     }
-  }, [treblePart, bassPart, timeSig, keySig, initialTempo, tempoChanges, systemLayout, previewIds])
+  }, [treblePart, bassPart, timeSig, keySig, initialTempo, tempoChanges, systemLayout, previewIds, partialTiesFrom])
 
   // Re-render the grey cursor ghost only when the selected note params change.
   // Clef-independent glyph, so one render serves both staves.
@@ -380,45 +460,109 @@ export function GrandStaffCanvas({
     setKeyboardCursor(null)
   }, [isSharpshooterMode])
 
+  // Every cursor records the id of its bar, read from the measures it was positioned against, so a
+  // later layout can find that bar again even if page view re-flowed it to another index or onto
+  // another line. Only called from handlers and effects (it reads refs).
+  const stampBar = useCallback((c: KeyboardCursor): KeyboardCursor =>
+    ({ ...c, measureId: (c.stave === 'treble' ? trebleMeasuresRef.current : bassMeasuresRef.current)[c.measureIndex]?.id }), [])
+
+  const fullMeasuresFor = useCallback((stave: 'treble' | 'bass') =>
+    stave === 'treble' ? fullTrebleMeasuresRef.current : fullBassMeasuresRef.current, [])
+
+  // Post the cursor to the system canvas drawing whole-part bar `global`; this canvas lets go of
+  // the keyboard. False when not in page view or no such bar.
+  const handOffCursor = useCallback((base: KeyboardCursor, global: number, land: CursorLanding): boolean => {
+    const relay = cursorRelayRef.current
+    const full = fullMeasuresFor(base.stave)
+    if (!relay || !full || global < 0 || global >= full.length) return false
+    relay.send({ partId: treblePart.id, measureIndex: global, land, stepsDown: base.stepsDown, stave: base.stave })
+    mouseInStaffRef.current = false
+    setHoverInfo(null)
+    setKeyboardCursor(null)
+    return true
+  }, [fullMeasuresFor, treblePart.id])
+
+  // Move the keyboard cursor into bar `local` on its stave; in page view a bar outside this
+  // system hands the cursor off to the canvas that draws it. See StaffCanvas.moveCursorToMeasure.
+  const moveCursorToMeasure = useCallback((base: KeyboardCursor, local: number, land: CursorLanding): KeyboardCursor | 'handedOff' | null => {
+    const lay = layoutRef.current
+    const bar = lay?.measures[local]
+    if (lay && bar) {
+      const notes = base.stave === 'treble' ? lay.trebleNotes : lay.bassNotes
+      const spot = landInMeasure(notes, bar, local, land)
+      return spot ? { ...base, ...spot, measureIndex: local } : null
+    }
+    return handOffCursor(base, measureOffsetRef.current + local, land) ? 'handedOff' : null
+  }, [handOffCursor])
+
+  // Re-derive the keyboard cursor against the current layout (see StaffCanvas.settleCursor):
+  // snap to its anchor, re-pin or advance from the end slot, and follow its bar by id when page
+  // view re-flows it onto another line. Returns the cursor to show, or null if it left.
+  const settleCursor = useCallback((kc: KeyboardCursor): KeyboardCursor | null => {
+    const lay = layoutRef.current
+    if (!lay) return kc
+    const ms = kc.stave === 'treble' ? trebleMeasuresRef.current : bassMeasuresRef.current
+    let mIdx = kc.measureIndex
+    if (kc.measureId) {
+      mIdx = ms.findIndex(m => m.id === kc.measureId)
+      if (mIdx === -1) {
+        const global = fullMeasuresFor(kc.stave)?.findIndex(m => m.id === kc.measureId) ?? -1
+        if (!handOffCursor(kc, global, landingFor(kc))) setKeyboardCursor(null)
+        return null
+      }
+    }
+    const staveNotes = kc.stave === 'treble' ? lay.trebleNotes : lay.bassNotes
+    if (kc.anchorId) {
+      const note = staveNotes.find(n => n.id === kc.anchorId)
+      return note ? { ...kc, x: note.cx, measureIndex: note.measureIndex } : { ...kc, measureIndex: mIdx }
+    }
+    if (kc.atEnd) {
+      const g = lay.measures[mIdx]
+      if (!g) return { ...kc, measureIndex: mIdx }
+      // If placing the last note just filled this bar, advance to the start of the next one
+      // (on the next line too, in page view) so the cursor doesn't linger in a dead end slot.
+      const here = ms[mIdx]
+      if (here && isMeasureFull(here, effectiveTimeSigAt(ms, mIdx, timeSigRef.current))) {
+        const moved = moveCursorToMeasure(kc, mIdx + 1, { kind: 'first' })
+        if (moved === 'handedOff') return null
+        if (moved) return moved
+      }
+      return { ...kc, x: g.x + g.width - CURSOR_SLOT_INSET, measureIndex: mIdx }
+    }
+    return { ...kc, measureIndex: mIdx }
+  }, [handOffCursor, moveCursorToMeasure, fullMeasuresFor])
+
   useEffect(() => {
     if (!layout) return
     const kc = keyboardCursorRef.current
     if (!kc) return
-    const staveNotes = kc.stave === 'treble' ? layout.trebleNotes : layout.bassNotes
-    if (kc.anchorId) {
-      const note = staveNotes.find(n => n.id === kc.anchorId)
-      if (!note) return
-      if (Math.abs(note.cx - kc.x) > 0.5 || note.measureIndex !== kc.measureIndex) {
-        setKeyboardCursor({ ...kc, x: note.cx, measureIndex: note.measureIndex })
-      }
-      return
+    const next = settleCursor(kc)
+    if (!next) return
+    if (Math.abs(next.x - kc.x) > 0.5 || next.measureIndex !== kc.measureIndex
+      || next.anchorId !== kc.anchorId || next.atEnd !== kc.atEnd) {
+      setKeyboardCursor(stampBar(next))
     }
-    if (kc.atEnd) {
-      const g = layout.measures[kc.measureIndex]
-      if (!g) return
-      // If placing the last note just filled this bar, there's nothing more to add
-      // here — advance to the start of the next measure (if one exists) so the cursor
-      // doesn't linger in the now-dead end slot.
-      const measureHere = measuresForStave(kc.stave)[kc.measureIndex]
-      const nextG = layout.measures[kc.measureIndex + 1]
-      if (measureHere && nextG && isMeasureFull(measureHere, effectiveTimeSigAt(measuresForStave(kc.stave), kc.measureIndex, timeSig))) {
-        const nextNotes = staveNotes
-          .filter(n => n.measureIndex === kc.measureIndex + 1)
-          .sort((a, b) => a.cx - b.cx)
-        const first = nextNotes[0]
-        setKeyboardCursor({
-          ...kc,
-          x: first ? first.cx : nextG.x + 16,
-          measureIndex: kc.measureIndex + 1,
-          anchorId: first?.id,
-          atEnd: false,
-        })
-        return
-      }
-      const endX = g.x + g.width - 16
-      if (Math.abs(endX - kc.x) > 0.5) setKeyboardCursor({ ...kc, x: endX })
+  }, [layout, settleCursor, stampBar])
+
+  // Page view: adopt a cursor handed off by another system's canvas (see StaffCanvas).
+  const pendingHandoff = cursorRelay?.pending
+  useEffect(() => {
+    if (!pendingHandoff || !cursorRelay || !layout || pendingHandoff.partId !== treblePart.id) return
+    const stave = pendingHandoff.stave ?? 'treble'
+    const local = pendingHandoff.measureIndex - measureOffset
+    const count = (stave === 'treble' ? treblePart : bassPart).measures.length
+    if (local < 0 || local >= count || layout.measures.length !== count) return
+    const notes = stave === 'treble' ? layout.trebleNotes : layout.bassNotes
+    const spot = landInMeasure(notes, layout.measures[local], local, pendingHandoff.land)
+    if (!spot) return
+    cursorRelay.accept(pendingHandoff)
+    mouseInStaffRef.current = true
+    const adopted = settleCursor({ stepsDown: pendingHandoff.stepsDown, measureIndex: local, stave, ...spot })
+    if (adopted) {
+      setKeyboardCursor(stampBar(adopted))
+      scrollRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     }
-  }, [layout])
+  }, [pendingHandoff, cursorRelay, layout, treblePart, bassPart, measureOffset, settleCursor, stampBar])
 
   const commitInsert = (events: NoteEvent[]) => {
     if (insertSession) {
@@ -541,6 +685,22 @@ export function GrandStaffCanvas({
     const pitch = ev.pitches[bi]
     if (!pitch) return null
     return { noteId: note.id, pitchId: pitch.id, x: note.xs[bi] ?? note.x, y: note.ys[bi] ?? note.y }
+  }
+
+  // Page view tie spans (see StaffCanvas): which stave a part is, where one of its noteheads is
+  // drawn on this system (null when not on it), and whether a tie from `fromId` runs forward here.
+  const staveOfPart = (id: string): 'treble' | 'bass' | null =>
+    id === treblePart.id ? 'treble' : id === bassPart.id ? 'bass' : null
+  const headPosition = (stave: 'treble' | 'bass', noteId: string, pitchId: string): { x: number; y: number } | null => {
+    const note = (stave === 'treble' ? layout?.trebleNotes : layout?.bassNotes)?.find(n => n.id === noteId)
+    if (!note) return null
+    const ev = (stave === 'treble' ? treblePart : bassPart).measures[note.measureIndex]?.notes.find(n => n.id === noteId)
+    const i = ev?.type === 'note' ? ev.pitches.findIndex(p => p.id === pitchId) : -1
+    return i === -1 ? null : { x: note.xs[i] ?? note.x, y: note.ys[i] ?? note.y }
+  }
+  const spanRunsForward = (stave: 'treble' | 'bass', fromId: string): boolean => {
+    const whole = (stave === 'treble' ? fullTrebleMeasures : fullBassMeasures) ?? (stave === 'treble' ? treblePart : bassPart).measures
+    return whole.findIndex(m => m.notes.some(n => n.id === fromId)) < measureOffset
   }
 
   // Apply the active modifier tool(s) — dot and/or accidental — to an existing note,
@@ -724,8 +884,10 @@ export function GrandStaffCanvas({
       for (const ann of anns) {
         const idx = part.measures.findIndex(m => m.id === ann.anchor.measureId)
         const g = idx >= 0 ? layout.measures[idx] : undefined
-        if (!g) continue
-        const r = annotationBounds(ann, g.x, staveY)
+        const surface = surfaceFor(part.id)
+        const onSurface = !ann.anchor.auto && surface ? markBoundsOnSurface(ann, surface, staveY) : undefined
+        if (!onSurface && !g) continue
+        const r = onSurface ?? annotationBounds(ann, g!.x, staveY)
         if (!rectHit(r, x, y, BRUSH_R)) continue
         const key = `a:${ann.id}`
         if (broomRef.current.has(key)) continue
@@ -833,6 +995,10 @@ export function GrandStaffCanvas({
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isRealPointerMove(e.nativeEvent)) return
+    // The pointer is over this staff, so it owns the keyboard — even if a page-view cursor
+    // handoff gave the keyboard to another system's canvas since it entered.
+    mouseInStaffRef.current = true
     if (isSelectMode) {
       const coords = getCoords(e)
       if (!coords) return
@@ -868,6 +1034,30 @@ export function GrandStaffCanvas({
       const coords = getCoords(e)
       if (!coords) { setHoverMeasure(null); return }
       setHoverMeasure(getMeasureIndexAtX(coords.x))
+      const span = tieSpanRelay?.span
+      const spanStave = span && !tieDrag ? staveOfPart(span.partId) : null
+      if (span && spanStave) {
+        // Released outside the window, where no mouseup reached us: the drag is over.
+        if ((e.buttons & 1) === 0) { tieSpanRelay.end(); setSpanAim(null); return }
+        const from = headPosition(spanStave, span.fromId, span.fromPitchId)
+        if (from) {
+          // Back on the system it started on: carry on as an ordinary drag.
+          tieSpanRelay.end()
+          setSpanAim(null)
+          setTieDrag({
+            partId: span.partId, fromId: span.fromId, fromPitchId: span.fromPitchId, fromX: from.x, fromY: from.y,
+            curX: coords.x, curY: coords.y, lockId: null, lockPitchId: null, lockX: coords.x, lockY: coords.y,
+          })
+          return
+        }
+        // The tie stays on its own stave, wherever the pointer is.
+        const isTreble = spanStave === 'treble'
+        const head = nearestHeadAt(isTreble ? layout?.trebleNotes ?? [] : layout?.bassNotes ?? [],
+          (isTreble ? treblePart : bassPart).measures, coords.x, coords.y)
+        setSpanAim({ x: coords.x, y: coords.y, lock: head })
+        tieSpanRelay.aim({ forward: spanRunsForward(spanStave, span.fromId), locked: head !== null })
+        return
+      }
       if (tieDrag) {
         // Lock the dragging end onto the nearest notehead on the source's stave, so the
         // grey preview snaps exactly where the slur will land.
@@ -978,6 +1168,7 @@ export function GrandStaffCanvas({
         }
       }
     }
+    if (isPlaceMode && placingDrag.begin(coords, whichStave(coords.y))) return
     if (isPlaceMode) { placeDownRef.current = coords; return }
     if (!isTieMode) return
     const stave = whichStave(coords.y)
@@ -1064,6 +1255,26 @@ export function GrandStaffCanvas({
       return
     }
     if (!isTieMode) return
+    const span = tieSpanRelay?.span
+    const spanStave = span && !tieDrag ? staveOfPart(span.partId) : null
+    if (span && spanStave) {
+      // A drag from another system released here: target on the source's stave, and the tie is
+      // built against that stave's whole part (the source isn't in this slice).
+      const coords = getCoords(e)
+      const isTreble = spanStave === 'treble'
+      const target = coords
+        ? nearestHeadAt(isTreble ? layout?.trebleNotes ?? [] : layout?.bassNotes ?? [], (isTreble ? treblePart : bassPart).measures, coords.x, coords.y)
+        : null
+      tieSpanRelay.end()
+      setSpanAim(null)
+      if (!target) return
+      const whole = (isTreble ? fullTrebleMeasures : fullBassMeasures) ?? (isTreble ? treblePart : bassPart).measures
+      const tie = buildTie(whole, span.fromId, span.fromPitchId, target.noteId, target.pitchId)
+      if (!tie) return
+      dispatch({ type: 'ADD_TIES', partId: span.partId, ties: [tie] })
+      onTieComplete?.()
+      return
+    }
     if (!tieDrag) return
     const coords = getCoords(e)
     // A grand-staff tie stays within one part: resolve the target on the source's stave.
@@ -1101,7 +1312,12 @@ export function GrandStaffCanvas({
       const measure = part.measures[idx]
       const g = layout?.measures[idx]
       if (!measure || !g) return null
-      const { annotation, edit } = buildAnnotation(selectedAnnotation, measure.id, x - g.x, y - staveY)
+      const surface = surfaceFor(part.id)
+      const gi = measureOffset + idx
+      const built = buildAnnotation(selectedAnnotation, measure.id, x - g.x, y - staveY, surface?.atX(gi, x))
+      const edit = built.edit
+      const annotation = snapBarGlyph(built.annotation, x, surface)
+      if (annotation.kind === 'line' && surface) annotation.endAt = endAtFromX(surface, gi, g.x + annotation.endDX)
       dispatch({ type: 'ADD_ANNOTATION', partId: part.id, annotation })
       onAnnotationSpawned?.(edit ? annotation.id : null)
       return annotation.id
@@ -1283,7 +1499,13 @@ export function GrandStaffCanvas({
     const mIdx = kc?.measureIndex ?? getMeasureIndexAtX(cursorX)
     const part = stave === 'treble' ? treblePart : bassPart
     if (!part.measures[mIdx]) return
-    const plan = planPaste({ partId: part.id, measures: part.measures, startIndex: mIdx, events: cloneWithFreshIds(clip), globalTimeSig: timeSig })
+    // Plan against the whole part: in page view the free run continues onto the next line (see
+    // StaffCanvas — the slice's meter is the right fallback from its first bar on).
+    const full = stave === 'treble' ? fullTrebleMeasures : fullBassMeasures
+    const plan = planPaste({
+      partId: part.id, measures: full ?? part.measures, startIndex: measureOffset + mIdx,
+      events: cloneWithFreshIds(clip), globalTimeSig: timeSig,
+    })
     if (!plan.ok) {
       flashFail(stave, mIdx)
       onPasteFailed?.()
@@ -1299,6 +1521,9 @@ export function GrandStaffCanvas({
   // and close out anything it was in the middle of.
   const leaveStaff = () => {
     mouseInStaffRef.current = false
+    // Page view: a tie drag leaving its system isn't abandoned — it may end on the next line.
+    if (tieDrag && tieSpanRelay) tieSpanRelay.begin({ partId: tieDrag.partId, fromId: tieDrag.fromId, fromPitchId: tieDrag.fromPitchId })
+    setSpanAim(null)
     setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
     if (glyphEdit) setGlyphEdit(null)
     if (!insertSession) setInsertHover(null)
@@ -1319,7 +1544,10 @@ export function GrandStaffCanvas({
   useEffect(() => {
     if (readOnly) return
     const onMove = (e: MouseEvent) => {
-      if (!mouseInStaffRef.current) return
+      // Content scrolling under a still pointer isn't the mouse taking over (see cursorRelay).
+      // Asked first so every move is seen, keeping the last pointer position current.
+      const moved = isRealPointerMove(e)
+      if (!mouseInStaffRef.current || !moved) return
       const card = scrollRef.current
       const target = e.target as Node | null
       if (card && target && card.contains(target)) return
@@ -1391,11 +1619,11 @@ export function GrandStaffCanvas({
       switch (e.key) {
         case 'ArrowUp':
           e.preventDefault()
-          setKeyboardCursor({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 })
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 }))
           break
         case 'ArrowDown':
           e.preventDefault()
-          setKeyboardCursor({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 })
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 }))
           break
         case 'ArrowLeft': {
           e.preventDefault()
@@ -1406,24 +1634,13 @@ export function GrandStaffCanvas({
             .sort((a, b) => a.x - b.x)
           const prev = [...notesInM].reverse().find(n => n.cx < baseCursor.x - 1)
           if (prev) {
-            setKeyboardCursor({ ...baseCursor, x: prev.cx, anchorId: prev.id, atEnd: false })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: prev.cx, anchorId: prev.id, atEnd: false }))
             break
           }
-          const prevG = currentLayout.measures[baseCursor.measureIndex - 1]
-          if (prevG) {
-            const prevNotes = staveNotes
-              .filter(n => n.measureIndex === baseCursor.measureIndex - 1)
-              .sort((a, b) => a.cx - b.cx)
-            const last = prevNotes[prevNotes.length - 1]
-            const targetX = last ? last.cx : prevG.x + prevG.width - 16
-            setKeyboardCursor({
-              ...baseCursor,
-              x: targetX,
-              measureIndex: baseCursor.measureIndex - 1,
-              anchorId: last?.id,
-              atEnd: !last,
-            })
-          }
+          // Cross into the previous bar (its last note, or end slot) — onto the previous line
+          // in page view when this is the first bar on this one.
+          const moved = moveCursorToMeasure(baseCursor, baseCursor.measureIndex - 1, { kind: 'last' })
+          if (moved && moved !== 'handedOff') setKeyboardCursor(stampBar(moved))
           break
         }
         case 'ArrowRight': {
@@ -1437,30 +1654,19 @@ export function GrandStaffCanvas({
             .sort((a, b) => a.x - b.x)
           const next = notesInM.find(n => n.cx > baseCursor.x + 1)
           if (next) {
-            setKeyboardCursor({ ...baseCursor, x: next.cx, anchorId: next.id, atEnd: false })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: next.cx, anchorId: next.id, atEnd: false }))
             break
           }
           const measureHere = measuresForStave(baseCursor.stave)[mIdx]
           const full = measureHere ? isMeasureFull(measureHere, effectiveTimeSigAt(measuresForStave(baseCursor.stave), mIdx, timeSigRef.current)) : false
           const endSlotX = g ? g.x + g.width - 16 : baseCursor.x
           if (!full && !baseCursor.atEnd) {
-            setKeyboardCursor({ ...baseCursor, x: endSlotX, anchorId: undefined, atEnd: true })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: endSlotX, anchorId: undefined, atEnd: true }))
             break
           }
-          const nextG = currentLayout.measures[mIdx + 1]
-          if (nextG) {
-            const nextNotes = staveNotes
-              .filter(n => n.measureIndex === mIdx + 1)
-              .sort((a, b) => a.cx - b.cx)
-            const first = nextNotes[0]
-            setKeyboardCursor({
-              ...baseCursor,
-              x: first ? first.cx : nextG.x + 16,
-              measureIndex: mIdx + 1,
-              anchorId: first?.id,
-              atEnd: false,
-            })
-          }
+          // In page view the next bar may start the next line.
+          const moved = moveCursorToMeasure(baseCursor, mIdx + 1, { kind: 'first' })
+          if (moved && moved !== 'handedOff') setKeyboardCursor(stampBar(moved))
           break
         }
         case 'Enter': {
@@ -1478,13 +1684,13 @@ export function GrandStaffCanvas({
               // spot of that measure (if this filled the bar, the reflow effect advances to
               // the next measure). With it off, stay anchored on the note just placed.
               if (advanceOnPlaceRef.current) {
-                setKeyboardCursor({ ...baseCursor, anchorId: undefined, atEnd: true })
+                setKeyboardCursor(stampBar({ ...baseCursor, anchorId: undefined, atEnd: true }))
               } else {
-                setKeyboardCursor({ ...baseCursor, anchorId: placedId, atEnd: false })
+                setKeyboardCursor(stampBar({ ...baseCursor, anchorId: placedId, atEnd: false }))
               }
             } else if (!baseCursor.atEnd) {
               // Edited an existing note (chord-add / rest-replace / modifier): stay on it.
-              setKeyboardCursor({ ...baseCursor, anchorId: placedId, atEnd: false })
+              setKeyboardCursor(stampBar({ ...baseCursor, anchorId: placedId, atEnd: false }))
             }
           }
           break
@@ -1493,7 +1699,7 @@ export function GrandStaffCanvas({
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [readOnly])
+  }, [readOnly, moveCursorToMeasure, stampBar])
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     // A glyph-handle drag just finished — swallow the synthesized click so it doesn't place.
@@ -1643,6 +1849,7 @@ export function GrandStaffCanvas({
               return i >= 0 && layout.measures[i] ? layout.measures[i].x : null
             }}
             measureNumber={mId => part.measures.find(m => m.id === mId)?.number ?? null}
+            surface={surfaceFor(part.id)}
             measureAtX={x => {
               const i = getMeasureIndexAtX(x)
               const m = part.measures[i]
@@ -1651,6 +1858,7 @@ export function GrandStaffCanvas({
             }}
             staveY={staveY}
             isSharpshooterMode={isSharpshooterMode}
+            draft={placingDraft?.partId === part.id ? placingDraft.ann : null}
             editingId={editingAnnotationId}
             setEditingId={id => onAnnotationSpawned?.(id)}
             dispatch={dispatch}
@@ -1802,6 +2010,26 @@ export function GrandStaffCanvas({
             }}
           />
         )}
+
+        {/* Page view: a tie drag spanning systems previews as its two engraved halves (see
+            StaffCanvas), on the source's stave. */}
+        {tieSpanRelay?.span && staveOfPart(tieSpanRelay.span.partId) && layout && layout.measures.length > 0 && (() => {
+          const span = tieSpanRelay.span
+          const stave = staveOfPart(span.partId)!
+          const first = layout.measures[0]
+          const last = layout.measures[layout.measures.length - 1]
+          const left = first.x, right = last.x + last.width
+          const from = headPosition(stave, span.fromId, span.fromPitchId)
+          if (from) {
+            const forward = span.target?.forward ?? true
+            return <TieArcPreview x1={from.x} y1={from.y} x2={forward ? right : left} y2={from.y}
+              locked={span.target?.locked ?? false} dots={[true, false]} lift={20} />
+          }
+          if (!spanAim) return null
+          const end = spanAim.lock ?? spanAim
+          return <TieArcPreview x1={spanRunsForward(stave, span.fromId) ? left : right} y1={end.y} x2={end.x} y2={end.y}
+            locked={spanAim.lock !== null} dots={[false, true]} lift={20} />
+        })()}
 
         {/* Replace-on-rest target: ring the rest the next click will overwrite. */}
         {activeHover?.restTarget && !isRest && !isTieMode && !isDeleteMode && !isBroomMode && !isInsertMode && !isSelectMode && !isSharpshooterMode && (

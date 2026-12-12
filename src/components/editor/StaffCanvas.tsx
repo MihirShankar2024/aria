@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { renderStaff, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { renderStaff, headCenterOffset, EDITOR_SYSTEM_X0, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
 import { staffYToPitch, staffStepToY, noteHasPitchAtStaffY, STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
 import { measureBeatCount, isMeasureFull, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
 import type { TupletSpec } from './PolyrhythmPicker'
@@ -19,10 +19,14 @@ import type { ScoreAction } from '../../state/actions'
 import { AnnotationsLayer } from './AnnotationsLayer'
 import { layoutMeasureMarks, type MeasureGeom, type EventGeom, type ResolvedPlacement } from '../../lib/annotations/placement'
 import { annotationBounds, rectHit } from '../../lib/annotations/geometry'
-import { buildAnnotation } from './annotationSpawn'
+import { surfaceFromLayout, endAtFromX, markBoundsOnSurface } from '../../lib/annotations/beatAnchor'
+import { annotationFromDrag, buildAnnotation, snapBarGlyph } from './annotationSpawn'
+import { useAnnotationPlacingDrag } from './useAnnotationPlacingDrag'
 import { placeNote, placeRest, addSlurOrTie, addMarking } from '../../lib/editing/commands'
 import type { PartContext, PlacementAnchor } from '../../lib/editing/types'
 import type { CatalogEntry } from '../../lib/annotations/catalog'
+import { landInMeasure, landingFor, isRealPointerMove, CURSOR_SLOT_INSET, type CursorLanding, type CursorRelay } from './cursorRelay'
+import { TieArcPreview, type TieSpanRelay } from './tieSpan'
 
 const EMPTY_ANNOTATIONS: Annotation[] = []
 
@@ -112,8 +116,16 @@ interface StaffCanvasProps {
   initialTempo?: number
   tempoChanges?: { measureNumber: number; tempo: number }[]
   systemLayout?: SystemLayout
+  /** The whole part (page mode draws a slice): for ties and line marks crossing this system's edge. */
+  fullMeasures?: Measure[]
+  /** Whole-part index of `measures[0]` (page mode); 0 in scroll mode. */
+  measureOffset?: number
   /** Page view: this canvas is one system on a page, so it never scrolls horizontally. */
   pageMode?: boolean
+  /** Page view: carries the keyboard cursor to and from the canvases drawing the other systems. */
+  cursorRelay?: CursorRelay
+  /** Page view: carries a tie/slur drag that leaves the system it started on. */
+  tieSpanRelay?: TieSpanRelay
   scrollSync?: ScrollSync
   pendingRestIds?: Set<string>
   isSelectMode?: boolean
@@ -145,6 +157,20 @@ interface StaffCanvasProps {
 }
 
 // A chosen insertion point: insert before measure.notes[gapIndex] in measure `measureIndex`.
+interface KeyboardCursor {
+  stepsDown: number   // overrides the mouse-derived stepsDown when set
+  x: number           // overrides the mouse x when set
+  measureIndex: number
+  // When the cursor is sitting on a note/rest, anchor to its id so the x can be
+  // re-derived from the note's center after layout reflows (adds/chords shift it).
+  anchorId?: string
+  // When the cursor is parked past the last note (the empty end slot), track it so
+  // it stays pinned to the measure's end after the measure shifts/expands.
+  atEnd?: boolean
+  // The bar's id, stamped by `setKeyboardCursor` (see there).
+  measureId?: string
+}
+
 interface InsertSession {
   measureIndex: number
   gapIndex: number
@@ -219,8 +245,12 @@ export function StaffCanvas({
   initialTempo,
   tempoChanges = [],
   systemLayout,
+  fullMeasures,
+  measureOffset = 0,
   scrollSync,
   pageMode = false,
+  cursorRelay,
+  tieSpanRelay,
   pendingRestIds,
   isSelectMode = false,
   selectedNoteIds,
@@ -259,6 +289,9 @@ export function StaffCanvas({
     onMoveDragActive?.(moveDrag ? new Set(moveDrag.keys) : null, moveDrag ? moveDrag.deltaSteps : 0)
   }, [moveDrag, onMoveDragActive])
   const [tieDrag, setTieDrag] = useState<TieDrag | null>(null)
+  // Page view: a tie drag that started on another system, now over this one — where the dragging
+  // end is (pointer, and the head it locks onto). See tieSpan.tsx.
+  const [spanAim, setSpanAim] = useState<{ x: number; y: number; lock: { noteId: string; pitchId: string; x: number; y: number } | null } | null>(null)
   const [slurEdit, setSlurEdit] = useState<SlurEdit | null>(null)
   const [glyphEdit, setGlyphEdit] = useState<GlyphEdit | null>(null)
   const [hoverMeasure, setHoverMeasure] = useState<number | null>(null)
@@ -278,27 +311,24 @@ export function StaffCanvas({
 
   // Keyboard adjustment: arrow keys nudge the cursor away from the raw mouse position.
   // Moving the mouse resets these back to null (mouse takes over again).
-  const [keyboardCursor, setKeyboardCursor] = useState<{
-    stepsDown: number   // overrides the mouse-derived stepsDown when set
-    x: number           // overrides the mouse x when set
-    measureIndex: number
-    // When the cursor is sitting on a note/rest, anchor to its id so the x can be
-    // re-derived from the note's center after layout reflows (adds/chords shift it).
-    anchorId?: string
-    // When the cursor is parked past the last note (the empty end slot), track it so
-    // it stays pinned to the measure's end after the measure shifts/expands.
-    atEnd?: boolean
-  } | null>(null)
+  const [keyboardCursor, setKeyboardCursor] = useState<KeyboardCursor | null>(null)
   const keyboardCursorRef = useRef(keyboardCursor)
   keyboardCursorRef.current = keyboardCursor
 
   // Report the cursor as a semantic location so the AI can resolve "here" with no selection.
+  // Only the canvas that holds the cursor speaks for it: with one canvas per part (and per system
+  // in page view), the others would otherwise overwrite it with null on every parent re-render.
+  const reportedCursorRef = useRef(false)
   useEffect(() => {
     if (!onCursorChange) return
-    if (!keyboardCursor) { onCursorChange(null); return }
-    const m = measures[keyboardCursor.measureIndex]
-    if (!m) { onCursorChange(null); return }
-    onCursorChange({ partId, measureNumber: m.number, eventId: keyboardCursor.anchorId })
+    const m = keyboardCursor ? measures[keyboardCursor.measureIndex] : undefined
+    if (keyboardCursor && m) {
+      reportedCursorRef.current = true
+      onCursorChange({ partId, measureNumber: m.number, eventId: keyboardCursor.anchorId })
+    } else if (reportedCursorRef.current) {
+      reportedCursorRef.current = false
+      onCursorChange(null)
+    }
   }, [keyboardCursor, measures, partId, onCursorChange])
 
   const markingRef = useRef(false)
@@ -323,6 +353,12 @@ export function StaffCanvas({
   measuresRef.current = measures
   const timeSigRef = useRef(timeSig)
   timeSigRef.current = timeSig
+  const fullMeasuresRef = useRef(fullMeasures)
+  useEffect(() => { fullMeasuresRef.current = fullMeasures }, [fullMeasures])
+  const measureOffsetRef = useRef(measureOffset)
+  useEffect(() => { measureOffsetRef.current = measureOffset }, [measureOffset])
+  const cursorRelayRef = useRef(cursorRelay)
+  useEffect(() => { cursorRelayRef.current = cursorRelay }, [cursorRelay])
   const mouseInStaffRef = useRef(false)
   const isSelectModeRef = useRef(isSelectMode)
   isSelectModeRef.current = isSelectMode
@@ -347,6 +383,41 @@ export function StaffCanvas({
     () => (transposedView ? transposeKeySigForDisplay(keySig, instrument) : keySig),
     [transposedView, keySig, instrument],
   )
+  // Page mode: the whole part's events in display space, so ties whose other end is on another
+  // system draw as half-curves to/from this system's edge (as on paper).
+  const partialTieEvents = useMemo(() => {
+    if (!pageMode || !fullMeasures) return undefined
+    const full = transposedView ? transposeMeasuresForDisplay(fullMeasures, instrument) : fullMeasures
+    return full.flatMap(m => m.notes)
+  }, [pageMode, fullMeasures, transposedView, instrument])
+  // This canvas as a mark surface: hand-placed marks resolve from their beat anchor against these
+  // columns, so they sit on the same beat in scroll mode, page mode and print.
+  const markSurface = useMemo(
+    () => (systemLayout ? surfaceFromLayout(fullMeasures ?? measures, measureOffset, systemLayout, EDITOR_SYSTEM_X0, headCenterOffset()) : undefined),
+    [systemLayout, fullMeasures, measures, measureOffset],
+  )
+  // Annotations: marks with a sizing gesture (hairpins, 8va, endings, gliss, arpeggio…) are sized
+  // while placed — press, drag, release — with a faded preview; a plain click still drops the default.
+  const placingDrag = useAnnotationPlacingDrag<null>({
+    containerRef,
+    entry: selectedAnnotation,
+    enabled: annotationEntry && !!selectedAnnotation && !!markSurface && !readOnly,
+    tolerance: PLACE_DRAG_TOLERANCE_PX,
+    onCommit: (a, b) => {
+      if (!selectedAnnotation || !markSurface) return
+      const annotation = annotationFromDrag(selectedAnnotation, a, b, markSurface, STAVE_Y)
+      if (!annotation) return
+      const mr = addMarking({ partId, measures, globalTimeSig: timeSig }, annotation)
+      if (mr.ok) mr.actions.forEach(dispatch)
+      onAnnotationSpawned?.(null)
+    },
+    onTap: (a, _ctx, altKey) => { placeAt(a.x, a.y, false, altKey) },
+  })
+  const placingDraft = useMemo(() => {
+    const d = placingDrag.drag
+    if (!placingDrag.showsDraft || !d || !selectedAnnotation || !markSurface) return null
+    return annotationFromDrag(selectedAnnotation, d.a, d.b, markSurface, STAVE_Y, 'placing-draft')
+  }, [placingDrag.drag, placingDrag.showsDraft, selectedAnnotation, markSurface])
 
   // A staff click resolves to a *written* pitch in transposed view; convert back to
   // concert before it is stored or compared against the concert-pitch store.
@@ -371,12 +442,13 @@ export function StaffCanvas({
         tempoChanges,
         systemLayout,
         previewIds,
+        partialTiesFrom: partialTieEvents,
       })
       setLayout(result)
     } catch (err) {
       console.error('Staff render failed', err)
     }
-  }, [displayMeasures, timeSig, displayKeySig, clef, ties, initialTempo, tempoChanges, systemLayout, previewIds])
+  }, [displayMeasures, timeSig, displayKeySig, clef, ties, initialTempo, tempoChanges, systemLayout, previewIds, partialTieEvents])
 
   // Re-render the grey cursor ghost only when the selected note params change.
   // Suppressed in every non-placement mode (no held note to preview there).
@@ -399,47 +471,111 @@ export function StaffCanvas({
   }, [selectedDuration, isDotted, selectedAccidental, isRest, clef, timeSig, keySig, activeVoice,
       isTieMode, isDeleteMode, isBroomMode, isInsertMode, isSelectMode, isFillMode, isSharpshooterMode, annotationEntry])
 
-  // After a reflow (e.g. first note in a bar, or adding a chord tone) a note's
-  // visual center shifts. If the keyboard cursor is anchored to that note, snap its
-  // x to the new center so the user stays "on" the note instead of just beside it.
+  // Every cursor records the id of its bar, read from the measures it was positioned against, so a
+  // later layout can find that bar again even if page view re-flowed it to another index or onto
+  // another line. Only called from handlers and effects (it reads refs).
+  const stampBar = useCallback((c: KeyboardCursor): KeyboardCursor =>
+    ({ ...c, measureId: measuresRef.current[c.measureIndex]?.id }), [])
+
+  // Post the cursor to whichever system canvas draws whole-part bar `global`, and let go of the
+  // keyboard here: the adopting canvas claims it. False when not in page view or no such bar.
+  const handOffCursor = useCallback((base: KeyboardCursor, global: number, land: CursorLanding): boolean => {
+    const relay = cursorRelayRef.current
+    const full = fullMeasuresRef.current
+    if (!relay || !full || global < 0 || global >= full.length) return false
+    relay.send({ partId, measureIndex: global, land, stepsDown: base.stepsDown })
+    mouseInStaffRef.current = false
+    setHoverInfo(null)
+    setKeyboardCursor(null)
+    return true
+  }, [partId])
+
+  // Move the keyboard cursor into bar `local` — an index into this canvas's measures, which may
+  // fall outside them: in page view the bar is then drawn by another system's canvas, and the
+  // cursor is handed off to it. Returns the cursor to show here, 'handedOff', or null when there
+  // is no such bar anywhere. Reads only refs (the once-bound keydown handler calls this).
+  const moveCursorToMeasure = useCallback((base: KeyboardCursor, local: number, land: CursorLanding): KeyboardCursor | 'handedOff' | null => {
+    const lay = layoutRef.current
+    const bar = lay?.measures[local]
+    if (lay && bar) {
+      const spot = landInMeasure(lay.notes, bar, local, land)
+      return spot ? { ...base, ...spot, measureIndex: local } : null
+    }
+    return handOffCursor(base, measureOffsetRef.current + local, land) ? 'handedOff' : null
+  }, [handOffCursor])
+
+  // Re-derive the keyboard cursor against the current layout. After a reflow (first note in a bar,
+  // a chord tone) a note's center shifts, so an anchored cursor snaps back onto it; an end-slot
+  // cursor re-pins to the bar's end, or moves on if the bar just filled. Page view re-paginates as
+  // bars widen, so the cursor's bar is found again by id — it may have moved index, or onto the
+  // next line, in which case the cursor follows it there. Returns the cursor to show, or null if
+  // it left this canvas.
+  const settleCursor = useCallback((kc: KeyboardCursor): KeyboardCursor | null => {
+    const lay = layoutRef.current
+    const ms = measuresRef.current
+    if (!lay) return kc
+    let mIdx = kc.measureIndex
+    if (kc.measureId) {
+      mIdx = ms.findIndex(m => m.id === kc.measureId)
+      if (mIdx === -1) {
+        const global = fullMeasuresRef.current?.findIndex(m => m.id === kc.measureId) ?? -1
+        // Not drawn anywhere else either: the bar was deleted, so the cursor goes with it.
+        if (!handOffCursor(kc, global, landingFor(kc))) setKeyboardCursor(null)
+        return null
+      }
+    }
+    if (kc.anchorId) {
+      const note = lay.notes.find(n => n.id === kc.anchorId)
+      return note ? { ...kc, x: note.cx, measureIndex: note.measureIndex } : { ...kc, measureIndex: mIdx }
+    }
+    if (kc.atEnd) {
+      const g = lay.measures[mIdx]
+      if (!g) return { ...kc, measureIndex: mIdx }
+      // If placing the last note just filled this bar, there's nothing more to add here —
+      // advance to the start of the next bar (on the next line too, in page view) so the
+      // cursor doesn't linger in the now-dead end slot.
+      const here = ms[mIdx]
+      if (here && isMeasureFull(here, effectiveTimeSigAt(ms, mIdx, timeSigRef.current))) {
+        const moved = moveCursorToMeasure(kc, mIdx + 1, { kind: 'first' })
+        if (moved === 'handedOff') return null
+        if (moved) return moved
+      }
+      return { ...kc, x: g.x + g.width - CURSOR_SLOT_INSET, measureIndex: mIdx }
+    }
+    return { ...kc, measureIndex: mIdx }
+  }, [handOffCursor, moveCursorToMeasure])
+
   useEffect(() => {
     if (!layout) return
     const kc = keyboardCursorRef.current
     if (!kc) return
-    if (kc.anchorId) {
-      const note = layout.notes.find(n => n.id === kc.anchorId)
-      if (!note) return
-      if (Math.abs(note.cx - kc.x) > 0.5 || note.measureIndex !== kc.measureIndex) {
-        setKeyboardCursor({ ...kc, x: note.cx, measureIndex: note.measureIndex })
-      }
-      return
+    const next = settleCursor(kc)
+    if (!next) return
+    if (Math.abs(next.x - kc.x) > 0.5 || next.measureIndex !== kc.measureIndex
+      || next.anchorId !== kc.anchorId || next.atEnd !== kc.atEnd) {
+      setKeyboardCursor(stampBar(next))
     }
-    if (kc.atEnd) {
-      const g = layout.measures[kc.measureIndex]
-      if (!g) return
-      // If placing the last note just filled this bar, there's nothing more to add
-      // here — advance to the start of the next measure (if one exists) so the cursor
-      // doesn't linger in the now-dead end slot.
-      const measureHere = measures[kc.measureIndex]
-      const nextG = layout.measures[kc.measureIndex + 1]
-      if (measureHere && nextG && isMeasureFull(measureHere, effectiveTimeSigAt(measures, kc.measureIndex, timeSig))) {
-        const nextNotes = layout.notes
-          .filter(n => n.measureIndex === kc.measureIndex + 1)
-          .sort((a, b) => a.cx - b.cx)
-        const first = nextNotes[0]
-        setKeyboardCursor({
-          ...kc,
-          x: first ? first.cx : nextG.x + 16,
-          measureIndex: kc.measureIndex + 1,
-          anchorId: first?.id,
-          atEnd: false,
-        })
-        return
-      }
-      const endX = g.x + g.width - 16
-      if (Math.abs(endX - kc.x) > 0.5) setKeyboardCursor({ ...kc, x: endX })
+  }, [layout, settleCursor, stampBar])
+
+  // Page view: adopt a cursor handed off by another system's canvas once this canvas draws its
+  // bar. The pointer is still over the old system, so this canvas claims the keyboard itself (the
+  // next real mouse move hands it back), and brings its system into view.
+  const pendingHandoff = cursorRelay?.pending
+  useEffect(() => {
+    if (!pendingHandoff || !cursorRelay || !layout || pendingHandoff.partId !== partId) return
+    const local = pendingHandoff.measureIndex - measureOffset
+    // A layout drawn for an older slice (it lags `measures` by one effect) would misplace it.
+    if (local < 0 || local >= measures.length || layout.measures.length !== measures.length) return
+    const spot = landInMeasure(layout.notes, layout.measures[local], local, pendingHandoff.land)
+    if (!spot) return
+    cursorRelay.accept(pendingHandoff)
+    mouseInStaffRef.current = true
+    const adopted = settleCursor({ stepsDown: pendingHandoff.stepsDown, measureIndex: local, ...spot })
+    if (adopted) {
+      setKeyboardCursor(stampBar(adopted))
+      scrollRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     }
-  }, [layout])
+  }, [pendingHandoff, cursorRelay, layout, partId, measureOffset, measures, settleCursor, stampBar])
 
   // After an edit re-renders the staff, smoothly recenter the active measure once
   // it drifts into the right quarter of the viewport (or off the left).
@@ -539,12 +675,12 @@ export function StaffCanvas({
       switch (e.key) {
         case 'ArrowUp': {
           e.preventDefault()
-          setKeyboardCursor({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 })
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 }))
           break
         }
         case 'ArrowDown': {
           e.preventDefault()
-          setKeyboardCursor({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 })
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 }))
           break
         }
         case 'ArrowLeft': {
@@ -556,19 +692,13 @@ export function StaffCanvas({
             .sort((a, b) => a.x - b.x)
           const prev = [...notesInM].reverse().find(n => n.cx < baseCursor.x - 1)
           if (prev) {
-            setKeyboardCursor({ ...baseCursor, x: prev.cx, anchorId: prev.id, atEnd: false })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: prev.cx, anchorId: prev.id, atEnd: false }))
             break
           }
-          // At the left edge: cross into the previous measure (its last note, or end slot).
-          const prevG = currentLayout.measures[mIdx - 1]
-          if (prevG) {
-            const prevNotes = currentLayout.notes
-              .filter(n => n.measureIndex === mIdx - 1)
-              .sort((a, b) => a.cx - b.cx)
-            const last = prevNotes[prevNotes.length - 1]
-            const targetX = last ? last.cx : prevG.x + prevG.width - 16
-            setKeyboardCursor({ ...baseCursor, x: targetX, measureIndex: mIdx - 1, anchorId: last?.id, atEnd: !last })
-          }
+          // At the left edge: cross into the previous measure (its last note, or end slot) —
+          // in page view, onto the previous line when this is the first bar on this one.
+          const moved = moveCursorToMeasure(baseCursor, mIdx - 1, { kind: 'last' })
+          if (moved && moved !== 'handedOff') setKeyboardCursor(stampBar(moved))
           break
         }
         case 'ArrowRight': {
@@ -581,7 +711,7 @@ export function StaffCanvas({
             .sort((a, b) => a.x - b.x)
           const next = notesInM.find(n => n.cx > baseCursor.x + 1)
           if (next) {
-            setKeyboardCursor({ ...baseCursor, x: next.cx, anchorId: next.id, atEnd: false })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: next.cx, anchorId: next.id, atEnd: false }))
             break
           }
           // No further note in this measure. If the bar still has room, park on the
@@ -593,18 +723,12 @@ export function StaffCanvas({
           const full = measureHere ? isMeasureFull(measureHere, effectiveTimeSigAt(measuresRef.current, mIdx, timeSigRef.current)) : false
           const endSlotX = g ? g.x + g.width - 16 : baseCursor.x
           if (!full && !baseCursor.atEnd) {
-            setKeyboardCursor({ ...baseCursor, x: endSlotX, anchorId: undefined, atEnd: true })
+            setKeyboardCursor(stampBar({ ...baseCursor, x: endSlotX, anchorId: undefined, atEnd: true }))
             break
           }
-          const nextG = currentLayout.measures[mIdx + 1]
-          if (nextG) {
-            const nextNotes = currentLayout.notes
-              .filter(n => n.measureIndex === mIdx + 1)
-              .sort((a, b) => a.cx - b.cx)
-            const first = nextNotes[0]
-            const targetX = first ? first.cx : nextG.x + 16
-            setKeyboardCursor({ ...baseCursor, x: targetX, measureIndex: mIdx + 1, anchorId: first?.id, atEnd: false })
-          }
+          // In page view the next bar may start the next line.
+          const moved = moveCursorToMeasure(baseCursor, mIdx + 1, { kind: 'first' })
+          if (moved && moved !== 'handedOff') setKeyboardCursor(stampBar(moved))
           break
         }
         case 'Enter': {
@@ -623,13 +747,13 @@ export function StaffCanvas({
               // this filled the bar, the reflow effect auto-advances to the next measure.
               // With it off, stay anchored on the note just placed.
               if (advanceOnPlaceRef.current) {
-                setKeyboardCursor({ ...baseCursor, anchorId: undefined, atEnd: true })
+                setKeyboardCursor(stampBar({ ...baseCursor, anchorId: undefined, atEnd: true }))
               } else {
-                setKeyboardCursor({ ...baseCursor, anchorId: placedId, atEnd: false })
+                setKeyboardCursor(stampBar({ ...baseCursor, anchorId: placedId, atEnd: false }))
               }
             } else if (!baseCursor.atEnd) {
               // Edited an existing note (chord-add / rest-replace / modifier): stay on it.
-              setKeyboardCursor({ ...baseCursor, anchorId: placedId, atEnd: false })
+              setKeyboardCursor(stampBar({ ...baseCursor, anchorId: placedId, atEnd: false }))
             }
           }
           break
@@ -638,7 +762,7 @@ export function StaffCanvas({
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [readOnly])
+  }, [readOnly, moveCursorToMeasure, stampBar])
 
   const commitInsert = (events: NoteEvent[]) => {
     if (insertSession) {
@@ -743,6 +867,19 @@ export function StaffCanvas({
     if (!pitch) return null
     return { noteId: note.id, pitchId: pitch.id, x: note.xs[bi] ?? note.x, y: note.ys[bi] ?? note.y }
   }
+
+  // Where a notehead is drawn on this canvas; null when its note isn't on this system.
+  const headPosition = (noteId: string, pitchId: string): { x: number; y: number } | null => {
+    const note = layout?.notes.find(n => n.id === noteId)
+    if (!note) return null
+    const ev = measures[note.measureIndex]?.notes.find(n => n.id === noteId)
+    const i = ev?.type === 'note' ? ev.pitches.findIndex(p => p.id === pitchId) : -1
+    return i === -1 ? null : { x: note.xs[i] ?? note.x, y: note.ys[i] ?? note.y }
+  }
+
+  // Page view: does a tie from note `fromId` (on another system) run forward into this one?
+  const spanRunsForward = (fromId: string): boolean =>
+    (fullMeasures ?? measures).findIndex(m => m.notes.some(n => n.id === fromId)) < measureOffset
 
   // The sticky articulation as a fresh single-mark list for a new event (undefined when none).
   const selArt = (): NoteArticulation[] | undefined =>
@@ -881,8 +1018,10 @@ export function StaffCanvas({
     for (const ann of annotations) {
       const idx = measures.findIndex(m => m.id === ann.anchor.measureId)
       const g = idx >= 0 ? layout.measures[idx] : undefined
-      if (!g) continue
-      const r = annotationBounds(ann, g.x, STAVE_Y)
+      // Hand-placed marks are hit where they are drawn (beat-resolved; a line's piece on this canvas).
+      const onSurface = !ann.anchor.auto && markSurface ? markBoundsOnSurface(ann, markSurface, STAVE_Y) : undefined
+      if (!onSurface && !g) continue
+      const r = onSurface ?? annotationBounds(ann, g!.x, STAVE_Y)
       if (!rectHit(r, x, y, BRUSH_R)) continue
       const key = `a:${ann.id}`
       if (broomRef.current.has(key)) continue
@@ -1014,6 +1153,10 @@ export function StaffCanvas({
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isRealPointerMove(e.nativeEvent)) return
+    // The pointer is over this staff, so it owns the keyboard — even if a page-view cursor
+    // handoff gave the keyboard to another system's canvas since it entered.
+    mouseInStaffRef.current = true
     if (isSelectMode) {
       const coords = getCoords(e)
       if (!coords) return
@@ -1050,6 +1193,26 @@ export function StaffCanvas({
       const coords = getCoords(e)
       if (!coords) { setHoverMeasure(null); return }
       setHoverMeasure(getMeasureIndexAtX(coords.x))
+      const span = tieSpanRelay?.span
+      if (!tieDrag && span && span.partId === partId) {
+        // Released outside the window, where no mouseup reached us: the drag is over.
+        if ((e.buttons & 1) === 0) { tieSpanRelay.end(); setSpanAim(null); return }
+        const from = headPosition(span.fromId, span.fromPitchId)
+        if (from) {
+          // Back on the system it started on: carry on as an ordinary drag.
+          tieSpanRelay.end()
+          setSpanAim(null)
+          setTieDrag({
+            fromId: span.fromId, fromPitchId: span.fromPitchId, fromX: from.x, fromY: from.y,
+            curX: coords.x, curY: coords.y, lockId: null, lockPitchId: null, lockX: coords.x, lockY: coords.y,
+          })
+          return
+        }
+        const head = nearestHeadAt(coords.x, coords.y)
+        setSpanAim({ x: coords.x, y: coords.y, lock: head })
+        tieSpanRelay.aim({ forward: spanRunsForward(span.fromId), locked: head !== null })
+        return
+      }
       if (tieDrag) {
         // Always lock the dragging end onto the nearest notehead (excluding the source
         // head), so the grey preview snaps exactly where the slur will be created.
@@ -1153,6 +1316,7 @@ export function StaffCanvas({
         return
       }
     }
+    if (isPlaceMode && placingDrag.begin(coords, null)) return
     if (isPlaceMode) { placeDownRef.current = coords; return }
     if (!isTieMode) return
     const head = nearestHeadAt(coords.x, coords.y)
@@ -1233,6 +1397,21 @@ export function StaffCanvas({
       return
     }
     if (!isTieMode) return
+    const span = tieSpanRelay?.span
+    if (!tieDrag && span && span.partId === partId) {
+      // A drag from another system released here. Its source isn't in this slice, so the tie is
+      // built against the whole part.
+      const coords = getCoords(e)
+      const target = coords ? nearestHeadAt(coords.x, coords.y) : null
+      tieSpanRelay.end()
+      setSpanAim(null)
+      if (!target) return
+      const res = addSlurOrTie({ partId, measures: fullMeasures ?? measures, globalTimeSig: timeSig }, span.fromId, span.fromPitchId, target.noteId, target.pitchId)
+      if (!res.ok) return
+      res.actions.forEach(dispatch)
+      onTieComplete?.()
+      return
+    }
     if (!tieDrag) return
     const coords = getCoords(e)
     const target = coords ? nearestHeadAt(coords.x, coords.y) : null
@@ -1259,7 +1438,11 @@ export function StaffCanvas({
       const measure = measures[idx]
       const g = layoutRef.current?.measures[idx]
       if (!measure || !g) return null
-      const { annotation, edit } = buildAnnotation(selectedAnnotation, measure.id, x - g.x, y - STAVE_Y)
+      const gi = measureOffset + idx
+      const built = buildAnnotation(selectedAnnotation, measure.id, x - g.x, y - STAVE_Y, markSurface?.atX(gi, x))
+      const edit = built.edit
+      const annotation = snapBarGlyph(built.annotation, x, markSurface)
+      if (annotation.kind === 'line' && markSurface) annotation.endAt = endAtFromX(markSurface, gi, g.x + annotation.endDX)
       const mr = addMarking({ partId, measures, globalTimeSig: timeSig }, annotation)
       if (mr.ok) mr.actions.forEach(dispatch)
       onAnnotationSpawned?.(edit ? annotation.id : null)
@@ -1386,7 +1569,13 @@ export function StaffCanvas({
     if (cursorX == null) return
     const mIdx = kc?.measureIndex ?? getMeasureIndexAtX(cursorX)
     if (!measures[mIdx]) return
-    const plan = planPaste({ partId, measures, startIndex: mIdx, events: cloneWithFreshIds(clip), globalTimeSig: timeSig })
+    // Plan against the whole part: in page view the free run continues onto the next line. The
+    // slice's `timeSig` is the meter in force at its first bar, which is the right fallback for
+    // every bar from there on — and paste only flows forward.
+    const plan = planPaste({
+      partId, measures: fullMeasures ?? measures, startIndex: measureOffset + mIdx,
+      events: cloneWithFreshIds(clip), globalTimeSig: timeSig,
+    })
     if (!plan.ok) {
       flashFailMeasure(mIdx)
       onPasteFailed?.()
@@ -1402,6 +1591,9 @@ export function StaffCanvas({
   // and close out anything it was in the middle of.
   const leaveStaff = () => {
     mouseInStaffRef.current = false
+    // Page view: a tie drag leaving its system isn't abandoned — it may end on the next line.
+    if (tieDrag && tieSpanRelay) tieSpanRelay.begin({ partId, fromId: tieDrag.fromId, fromPitchId: tieDrag.fromPitchId })
+    setSpanAim(null)
     setHoverInfo(null); setTieDrag(null); setHoverMeasure(null); setKeyboardCursor(null)
     if (glyphEdit) setGlyphEdit(null)
     if (!insertSession) setInsertHover(null)
@@ -1422,7 +1614,10 @@ export function StaffCanvas({
   useEffect(() => {
     if (readOnly) return
     const onMove = (e: MouseEvent) => {
-      if (!mouseInStaffRef.current) return
+      // Content scrolling under a still pointer isn't the mouse taking over (see cursorRelay).
+      // Asked first so every move is seen, keeping the last pointer position current.
+      const moved = isRealPointerMove(e)
+      if (!mouseInStaffRef.current || !moved) return
       const card = scrollRef.current
       const target = e.target as Node | null
       if (card && target && card.contains(target)) return
@@ -1636,6 +1831,7 @@ export function StaffCanvas({
               return i >= 0 && layout.measures[i] ? layout.measures[i].x : null
             }}
             measureNumber={mId => measures.find(m => m.id === mId)?.number ?? null}
+            surface={markSurface}
             measureAtX={x => {
               const i = getMeasureIndexAtX(x)
               const m = measures[i]
@@ -1645,6 +1841,7 @@ export function StaffCanvas({
             staveY={STAVE_Y}
             autoPlacements={autoPlacements}
             isSharpshooterMode={isSharpshooterMode}
+            draft={placingDraft}
             editingId={editingAnnotationId}
             setEditingId={id => onAnnotationSpawned?.(id)}
             dispatch={dispatch}
@@ -1801,6 +1998,26 @@ export function StaffCanvas({
               <circle cx={x2} cy={y2} r={4} fill={locked ? 'rgba(120,120,120,0.8)' : 'rgba(120,120,120,0.4)'} />
             </svg>
           )
+        })()}
+
+        {/* Page view: a tie drag spanning systems previews as the two halves it will engrave as —
+            this system holds the source (runs off its edge toward the target) or the target (runs
+            in from its edge to the head the drag locks onto). */}
+        {tieSpanRelay?.span?.partId === partId && layout && layout.measures.length > 0 && (() => {
+          const span = tieSpanRelay.span
+          const first = layout.measures[0]
+          const last = layout.measures[layout.measures.length - 1]
+          const left = first.x, right = last.x + last.width
+          const from = headPosition(span.fromId, span.fromPitchId)
+          if (from) {
+            const forward = span.target?.forward ?? true
+            return <TieArcPreview x1={from.x} y1={from.y} x2={forward ? right : left} y2={from.y}
+              locked={span.target?.locked ?? false} dots={[true, false]} lift={20} />
+          }
+          if (!spanAim) return null
+          const end = spanAim.lock ?? spanAim
+          return <TieArcPreview x1={spanRunsForward(span.fromId) ? left : right} y1={end.y} x2={end.x} y2={end.y}
+            locked={spanAim.lock !== null} dots={[false, true]} lift={20} />
         })()}
 
         {/* Replace-on-rest target: ring the rest the next click will overwrite. */}

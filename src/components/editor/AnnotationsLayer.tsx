@@ -3,7 +3,10 @@ import { Bold, Italic } from 'lucide-react'
 import type { Annotation, TextAnnotationStyle } from '../../types/score'
 import type { ScoreAction } from '../../state/actions'
 import type { ResolvedPlacement } from '../../lib/annotations/placement'
-import { buildLineShape } from '../../lib/annotations/lineShapes'
+import { buildLineShape, clampHairpinOpening, hairpinOpening } from '../../lib/annotations/lineShapes'
+import { endAtFromX, manualLinePiece, manualX, type MarkSurface } from '../../lib/annotations/beatAnchor'
+import { barGlyphBounds, barGlyphY, isBarGlyph, nearestBarIndex } from '../../lib/annotations/barGlyph'
+import { STAVE_TOP_OFFSET } from '../../lib/vexflow/hitTest'
 
 /** Which sharpshooter scale handle (if any) a glyph mark exposes, keyed by catalog symbolId. */
 function glyphScaleMode(symbolId: string): 'vertical' | 'uniform' | null {
@@ -22,18 +25,27 @@ interface AnnotationsLayerProps {
   /** Find the measure under an absolute x (its id + left-edge x), for re-anchoring a dragged
    *  measure-number box to whichever measure it lands in. */
   measureAtX: (x: number) => { measureId: string; measureX: number } | null
+  /**
+   * This canvas's measures as a mark surface: hand-placed marks resolve their x from their beat
+   * anchor against it (so they stay on their beat in scroll mode, page mode and print), line marks
+   * that cross the canvas edge draw just their piece, and drags record the new beat anchor.
+   * Without it marks fall back to raw px from their measure's left edge.
+   */
+  surface?: MarkSurface
   /** Staff-top y the annotation dy offsets are measured from. */
   staveY: number
   /** Absolute (x,y) for AI/auto-placed marks (anchor.auto), resolved from note geometry. Marks not in
    *  this map use their stored dx/dy. */
   autoPlacements?: Map<string, ResolvedPlacement>
   isSharpshooterMode: boolean
+  /** A mark being sized while it is placed (drag in progress): drawn faded, not interactive. */
+  draft?: Annotation | null
   editingId: string | null
   setEditingId: (id: string | null) => void
   dispatch: (action: ScoreAction) => void
 }
 
-type DragKind = 'body' | 'start' | 'end' | 'scale'
+type DragKind = 'body' | 'start' | 'end' | 'scale' | 'opening'
 interface DragState {
   id: string
   kind: DragKind
@@ -47,7 +59,13 @@ interface DragState {
   baseScaleY: number
   scaleMode: 'vertical' | 'uniform' | null
   glyphFs: number
+  /** Hairpin opening drag: the opening at press, and the unit normal the lip handle moves along. */
+  baseOpening: number
+  nx: number
+  ny: number
 }
+
+const DRAFT_OPACITY = 0.45
 
 const FONT_OPTIONS = ['serif', 'sans-serif', 'monospace']
 
@@ -60,14 +78,61 @@ const FONT_OPTIONS = ['serif', 'sans-serif', 'monospace']
  * stretch behaviour (reusing the same model as tie handles).
  */
 export function AnnotationsLayer({
-  partId, annotations, measureX, measureNumber, measureAtX, staveY, autoPlacements, isSharpshooterMode, editingId, setEditingId, dispatch,
+  partId, annotations, measureX, measureNumber, measureAtX, surface, staveY, autoPlacements, isSharpshooterMode, draft, editingId, setEditingId, dispatch,
 }: AnnotationsLayerProps) {
+  const topLineY = staveY + STAVE_TOP_OFFSET
   // Absolute placement of an auto mark (or null if it's manual / has no resolved geometry).
   const autoOf = (ann: Annotation): ResolvedPlacement | null =>
     (ann.anchor.auto && autoPlacements?.get(ann.id)) || null
+  /**
+   * Where a mark is drawn on this canvas, before any live drag offset; null if it is not here.
+   * Line marks report their piece: `hasStart`/`hasEnd` say which ends (and handles) are on this
+   * canvas, `segment` how the piece is cut at the canvas edge.
+   */
+  const geomOf = (ann: Annotation) => {
+    const mx = measureX(ann.anchor.measureId)
+    // Repeat signs always snap to their barline and the staff (auto-placed or not; see barGlyph).
+    if (isBarGlyph(ann)) {
+      const x = surface ? manualX(ann, surface) : mx === null ? undefined : mx + ann.anchor.dx
+      if (x === undefined) return null
+      const y = barGlyphY(ann, topLineY)
+      return { x, y, x2: x, y2: y, hasStart: true, hasEnd: true, segment: undefined }
+    }
+    const auto = autoOf(ann)
+    if (auto) {
+      if (mx === null) return null
+      return { x: auto.x, y: auto.y, x2: auto.x2 ?? auto.x, y2: auto.y2 ?? auto.y, hasStart: true, hasEnd: true, segment: undefined }
+    }
+    if (ann.kind === 'line') {
+      if (surface) {
+        const p = manualLinePiece(ann, surface, staveY)
+        return p ? { x: p.x1, y: p.y1, x2: p.x2, y2: p.y2, hasStart: p.hasStart, hasEnd: p.hasEnd, segment: p.segment } : null
+      }
+      if (mx === null) return null
+      return { x: mx + ann.anchor.dx, y: staveY + ann.anchor.dy, x2: mx + ann.endDX, y2: staveY + ann.endDY, hasStart: true, hasEnd: true, segment: undefined }
+    }
+    const x = surface ? manualX(ann, surface) : mx === null ? undefined : mx + ann.anchor.dx
+    if (x === undefined) return null
+    return { x, y: staveY + ann.anchor.dy, x2: x, y2: staveY + ann.anchor.dy, hasStart: true, hasEnd: true, segment: undefined }
+  }
   const [drag, setDrag] = useState<DragState | null>(null)
   // Live cursor delta while dragging, applied on top of the base position for smooth feedback.
   const [delta, setDelta] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 })
+
+  /** A glyph's scale during a live scale-handle drag. */
+  function liveScale(ann: Annotation & { kind: 'glyph' }): { sx: number; sy: number } {
+    const fs = 30 * (ann.scale ?? 1)
+    const d = delta.dy / (fs || 1)
+    if (glyphScaleMode(ann.symbolId) === 'vertical') return { sx: ann.scaleX ?? 1, sy: Math.max(0.4, (ann.scaleY ?? 1) + d) }
+    const u = Math.max(0.4, (ann.scaleY ?? 1) + d)
+    return { sx: u, sy: u }
+  }
+
+  /** Measure id a repeat sign dropped at absolute x belongs to (nearest barline), or null. */
+  function nearestBarFor(symbolId: string, x: number): string | null {
+    if (!surface) return measureAtX(x)?.measureId ?? null
+    return surface.idAt(nearestBarIndex(symbolId, x, surface)) ?? surface.idAt(surface.measureAtX(x)) ?? null
+  }
 
   useEffect(() => {
     if (!drag) return
@@ -78,8 +143,25 @@ export function AnnotationsLayer({
       const dx = e.clientX - drag.startClientX
       const dy = e.clientY - drag.startClientY
       const ann = annotations.find(a => a.id === drag.id)
+      // Beat anchors for the released position, measured on this canvas's layout.
+      const atOf = (mId: string, absX: number) => {
+        const gi = surface?.indexOf(mId)
+        return surface && gi !== undefined ? surface.atX(gi, absX) : undefined
+      }
+      const endAtOf = (mId: string, absX: number) => {
+        const gi = surface?.indexOf(mId)
+        return surface && gi !== undefined ? endAtFromX(surface, gi, absX) : undefined
+      }
+      const mx0 = ann ? measureX(ann.anchor.measureId) ?? 0 : 0
       if (ann) {
-        if (drag.kind === 'scale' && ann.kind === 'glyph') {
+        if (drag.kind === 'opening' && ann.kind === 'line') {
+          dispatch({ type: 'SET_HAIRPIN_OPENING', partId, id: drag.id, opening: clampHairpinOpening(drag.baseOpening + 2 * (dx * drag.nx + dy * drag.ny)) })
+        } else if (drag.kind === 'body' && isBarGlyph(ann)) {
+          // A repeat sign moves to the barline nearest where it is dropped: a begin repeat to the
+          // bar starting there, an end repeat to the bar ending there.
+          const target = nearestBarFor(ann.symbolId, mx0 + drag.baseDx + dx)
+          if (target) dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: target, dx: 0, dy: ann.anchor.dy } })
+        } else if (drag.kind === 'scale' && ann.kind === 'glyph') {
           const d = drag.glyphFs ? dy / drag.glyphFs : 0
           if (drag.scaleMode === 'vertical') {
             dispatch({ type: 'SCALE_ANNOTATION', partId, id: drag.id, scaleX: drag.baseScaleX, scaleY: Math.max(0.4, drag.baseScaleY + d) })
@@ -89,7 +171,7 @@ export function AnnotationsLayer({
           }
         } else if (drag.kind === 'end' && ann.kind === 'line') {
           // Stretch: only the end endpoint moves.
-          dispatch({ type: 'STRETCH_ANNOTATION', partId, id: drag.id, endDX: drag.baseEndDX + dx, endDY: drag.baseEndDY + dy })
+          dispatch({ type: 'STRETCH_ANNOTATION', partId, id: drag.id, endDX: drag.baseEndDX + dx, endDY: drag.baseEndDY + dy, endAt: endAtOf(ann.anchor.measureId, mx0 + drag.baseEndDX + dx) })
         } else if (ann.kind === 'measureNumber') {
           // Re-anchor a measure-number box to whichever measure it lands over, so it always
           // shows that measure's number ("assess where they are horizontally"). dx is rebased
@@ -98,16 +180,16 @@ export function AnnotationsLayer({
           const absX = (mx ?? 0) + drag.baseDx + dx
           const target = measureAtX(absX)
           if (target) {
-            dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: target.measureId, dx: absX - target.measureX, dy: drag.baseDy + dy } })
+            dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: target.measureId, dx: absX - target.measureX, dy: drag.baseDy + dy, at: atOf(target.measureId, absX) } })
           } else {
-            dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: ann.anchor.measureId, dx: drag.baseDx + dx, dy: drag.baseDy + dy } })
+            dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: ann.anchor.measureId, dx: drag.baseDx + dx, dy: drag.baseDy + dy, at: atOf(ann.anchor.measureId, absX) } })
           }
         } else {
           // Move the anchor (start). For a line body-drag both endpoints travel together, so
           // shift the end by the same delta; a start-handle drag moves only the anchor.
-          dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: ann.anchor.measureId, dx: drag.baseDx + dx, dy: drag.baseDy + dy } })
+          dispatch({ type: 'MOVE_ANNOTATION', partId, id: drag.id, anchor: { measureId: ann.anchor.measureId, dx: drag.baseDx + dx, dy: drag.baseDy + dy, at: atOf(ann.anchor.measureId, mx0 + drag.baseDx + dx) } })
           if (ann.kind === 'line' && drag.kind === 'body') {
-            dispatch({ type: 'STRETCH_ANNOTATION', partId, id: drag.id, endDX: drag.baseEndDX + dx, endDY: drag.baseEndDY + dy })
+            dispatch({ type: 'STRETCH_ANNOTATION', partId, id: drag.id, endDX: drag.baseEndDX + dx, endDY: drag.baseEndDY + dy, endAt: endAtOf(ann.anchor.measureId, mx0 + drag.baseEndDX + dx) })
           }
         }
       }
@@ -117,30 +199,36 @@ export function AnnotationsLayer({
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     return () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp) }
-  }, [drag, annotations, dispatch, partId, measureX, measureAtX])
+  }, [drag, annotations, dispatch, partId, measureX, measureAtX, surface]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const beginDrag = (e: React.PointerEvent, ann: Annotation, kind: DragKind) => {
+  const beginDrag = (e: React.PointerEvent, ann: Annotation, kind: DragKind, lip?: { opening: number; nx: number; ny: number }) => {
     if (!isSharpshooterMode) return
     e.preventDefault()
     e.stopPropagation()
     // For an auto-placed mark, seed the drag from its rendered geometry so the release bakes a
     // concrete dx/dy (relative to measure/stave) — the reducer then clears `auto`, converting it to a
     // normal manual mark (behaves "until adjusted by the user, like ties").
-    const auto = autoOf(ann)
-    const mx0 = measureX(ann.anchor.measureId) ?? 0
+    // Seed from where the mark is DRAWN (its beat-resolved position), relative to the anchor
+    // measure's left edge — the release then records both px and the new beat anchor.
+    const g = geomOf(ann)
+    const mx = measureX(ann.anchor.measureId)
+    if (!g || mx === null) return
     setDrag({
       id: ann.id,
       kind,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      baseDx: auto ? auto.x - mx0 : ann.anchor.dx,
-      baseDy: auto ? auto.y - staveY : ann.anchor.dy,
-      baseEndDX: ann.kind === 'line' ? (auto?.x2 != null ? auto.x2 - mx0 : ann.endDX) : 0,
-      baseEndDY: ann.kind === 'line' ? (auto?.y2 != null ? auto.y2 - staveY : ann.endDY) : 0,
+      baseDx: g.x - mx,
+      baseDy: g.y - staveY,
+      baseEndDX: ann.kind === 'line' ? g.x2 - mx : 0,
+      baseEndDY: ann.kind === 'line' ? g.y2 - staveY : 0,
       baseScaleX: ann.kind === 'glyph' ? (ann.scaleX ?? 1) : 1,
       baseScaleY: ann.kind === 'glyph' ? (ann.scaleY ?? 1) : 1,
       scaleMode: ann.kind === 'glyph' ? glyphScaleMode(ann.symbolId) : null,
       glyphFs: ann.kind === 'glyph' ? 30 * (ann.scale ?? 1) : 0,
+      baseOpening: lip?.opening ?? 0,
+      nx: lip?.nx ?? 0,
+      ny: lip?.ny ?? 1,
     })
     setDelta({ dx: 0, dy: 0 })
   }
@@ -150,48 +238,53 @@ export function AnnotationsLayer({
 
   return (
     <div className="absolute inset-0" style={{ pointerEvents: 'none', zIndex: 30, overflow: 'visible' }}>
-      {annotations.map(ann => {
-        const mx = measureX(ann.anchor.measureId)
-        if (mx === null) return null
+      {(draft ? [...annotations, draft] : annotations).map(ann => {
+        const isDraft = ann === draft
+        // A draft is drawn faded and never takes the pointer (the canvas owns the placing drag).
+        const sharp = isSharpshooterMode && !isDraft
+        const fade = isDraft ? DRAFT_OPACITY : 1
+        const scaling = drag?.id === ann.id && drag.kind === 'scale'
+        // A repeat sign re-snaps as it is scaled, so position it with the live scale.
+        let placed: Annotation = ann
+        if (scaling && isBarGlyph(ann)) { const l = liveScale(ann); placed = { ...ann, scaleX: l.sx, scaleY: l.sy } }
+        const g = geomOf(placed)
+        if (!g) return null
 
         // start point (anchor) with live body/start drag offset. Auto-placed (AI) marks take their
-        // absolute (x,y) from the placement engine; manual marks use their stored dx/dy.
-        const auto = autoOf(ann)
+        // absolute (x,y) from the placement engine; manual marks resolve from their beat anchor.
         const bodyOff = liveOffset(ann.id, 'body')
         const startOff = drag?.id === ann.id && (drag.kind === 'body' || drag.kind === 'start') ? delta : { dx: 0, dy: 0 }
-        const x = (auto ? auto.x : mx + ann.anchor.dx) + startOff.dx
-        const y = (auto ? auto.y : staveY + ann.anchor.dy) + startOff.dy
+        const x = g.x + startOff.dx
+        const y = g.y + startOff.dy
 
-        const interactive = isSharpshooterMode || editingId === ann.id
+        const interactive = sharp || editingId === ann.id
 
         if (ann.kind === 'glyph') {
           const fs = 30 * (ann.scale ?? 1)
           const scMode = glyphScaleMode(ann.symbolId)
-          const scaling = drag?.id === ann.id && drag.kind === 'scale'
-          let sx = ann.scaleX ?? 1
-          let sy = ann.scaleY ?? 1
-          if (scaling) {
-            const d = delta.dy / (fs || 1)
-            if (scMode === 'vertical') sy = Math.max(0.4, (ann.scaleY ?? 1) + d)
-            else { const u = Math.max(0.4, (ann.scaleY ?? 1) + d); sx = u; sy = u }
-          }
+          const { sx, sy } = scaling ? liveScale(ann) : { sx: ann.scaleX ?? 1, sy: ann.scaleY ?? 1 }
+          // Scale handle: bottom-right of the glyph box; for a repeat sign, of its ink (which sits
+          // entirely above the box centre).
+          const ink = isBarGlyph(ann) ? barGlyphBounds({ ...ann, scaleX: sx, scaleY: sy }, 0, 0) : null
+          const handleLeft = ink ? `calc(50% + ${ink.x + ink.w}px)` : scMode === 'uniform' ? `calc(50% + ${(fs * sx) / 2}px)` : '50%'
+          const handleTop = ink ? '50%' : `calc(50% + ${(fs * sy) / 2}px)`
           return (
             <div
               key={ann.id}
               className="absolute"
-              style={{ left: x, top: y, transform: 'translate(-50%, -50%)', pointerEvents: isSharpshooterMode ? 'auto' : 'none', cursor: isSharpshooterMode ? 'move' : 'default' }}
+              style={{ left: x, top: y, transform: 'translate(-50%, -50%)', opacity: fade, pointerEvents: sharp ? 'auto' : 'none', cursor: sharp ? 'move' : 'default' }}
               onPointerDown={e => beginDrag(e, ann, 'body')}
             >
               <span style={{ display: 'inline-block', fontFamily: 'Bravura, serif', fontSize: fs, lineHeight: 1, color: '#18181b', userSelect: 'none', transform: `scale(${sx}, ${sy})`, transformOrigin: 'center' }}>
                 {ann.glyph}
               </span>
-              {isSharpshooterMode && scMode && (
+              {sharp && scMode && (
                 <div
                   title={scMode === 'vertical' ? 'Drag to stretch height' : 'Drag to scale'}
                   style={{
                     position: 'absolute',
-                    left: scMode === 'uniform' ? `calc(50% + ${(fs * sx) / 2}px)` : '50%',
-                    top: `calc(50% + ${(fs * sy) / 2}px)`,
+                    left: handleLeft,
+                    top: handleTop,
                     transform: 'translate(-50%, -50%)',
                     width: 11, height: 11, borderRadius: '9999px',
                     background: '#a78bfa', border: '1.5px solid #fff', cursor: 'ns-resize',
@@ -248,18 +341,35 @@ export function AnnotationsLayer({
 
         // line annotation. The end endpoint moves on a body-drag (both ends together) or an
         // end-handle drag, but stays put during a start-handle drag.
+        // A piece cut at this canvas's edge keeps that end fixed while the other is dragged; only
+        // the piece holding the line's start can be dragged as a whole.
         const endOff = liveOffset(ann.id, 'end')
-        const x1 = x
-        const y1 = y
-        const x2 = (auto ? (auto.x2 ?? auto.x) : mx + ann.endDX) + bodyOff.dx + endOff.dx
-        const y2 = (auto ? (auto.y2 ?? auto.y) : staveY + ann.endDY) + bodyOff.dy + endOff.dy
-        const shape = buildLineShape(ann.lineType, x1, y1, x2, y2)
+        const x1 = g.hasStart ? x : g.x
+        const y1 = g.hasStart ? y : g.y
+        const x2 = g.x2 + (g.hasEnd ? bodyOff.dx + endOff.dx : 0)
+        const y2 = g.y2 + (g.hasEnd ? bodyOff.dy + endOff.dy : 0)
+        const isHairpin = ann.lineType === 'cresc' || ann.lineType === 'decresc'
+        const len = Math.hypot(x2 - x1, y2 - y1)
+        const openingNow = drag?.id === ann.id && drag.kind === 'opening'
+          ? clampHairpinOpening(drag.baseOpening + 2 * (delta.dx * drag.nx + delta.dy * drag.ny))
+          : ann.opening
+        const shape = buildLineShape(ann.lineType, x1, y1, x2, y2, { segment: g.segment, opening: openingNow })
+        // Opening handle: on the upper lip of a whole hairpin's open end; dragging it away from the
+        // axis widens the mouth.
+        let lip: { x: number; y: number; opening: number; nx: number; ny: number } | null = null
+        if (isHairpin && sharp && g.hasStart && g.hasEnd && len > 0) {
+          const ux = (x2 - x1) / len, uy = (y2 - y1) / len
+          const nx = uy, ny = -ux                  // unit normal pointing to the upper lip
+          const open = hairpinOpening(openingNow, len)
+          const [ox, oy] = ann.lineType === 'cresc' ? [x2, y2] : [x1, y1]
+          lip = { x: ox + nx * open / 2, y: oy + ny * open / 2, opening: hairpinOpening(ann.opening, len), nx, ny }
+        }
         return (
-          <svg key={ann.id} className="absolute" style={{ left: 0, top: 0, width: '100%', height: '100%', pointerEvents: 'none', overflow: 'visible' }}>
+          <svg key={ann.id} className="absolute" style={{ left: 0, top: 0, width: '100%', height: '100%', pointerEvents: 'none', overflow: 'visible', opacity: fade }}>
             {/* fat invisible hit line for body drag */}
             {shape.paths.map((p, i) => (
               <path key={`hit-${i}`} d={p.d} stroke="transparent" strokeWidth={12} fill="none"
-                style={{ pointerEvents: isSharpshooterMode ? 'stroke' : 'none', cursor: 'move' }}
+                style={{ pointerEvents: sharp && g.hasStart ? 'stroke' : 'none', cursor: 'move' }}
                 onPointerDown={e => beginDrag(e, ann, 'body')} />
             ))}
             {shape.paths.map((p, i) => (
@@ -272,12 +382,23 @@ export function AnnotationsLayer({
             {shape.texts?.map((t, i) => (
               <text key={`t${i}`} x={t.x} y={t.y} fontSize={t.size} fill="#18181b" fontStyle={t.italic ? 'italic' : 'normal'}>{t.text}</text>
             ))}
-            {isSharpshooterMode && (
+            {lip && (
+              <rect x={lip.x - 5} y={lip.y - 5} width={10} height={10} rx={2} fill="#a78bfa" stroke="#fff" strokeWidth={1.5}
+                style={{ pointerEvents: 'all', cursor: 'ns-resize' }}
+                onPointerDown={e => beginDrag(e, ann, 'opening', lip!)}>
+                <title>Drag to change the opening</title>
+              </rect>
+            )}
+            {sharp && (
               <>
-                <circle cx={x1} cy={y1} r={6} fill="#a78bfa" stroke="#fff" strokeWidth={1.5}
-                  style={{ pointerEvents: 'all', cursor: 'grab' }} onPointerDown={e => beginDrag(e, ann, 'start')} />
-                <circle cx={x2} cy={y2} r={6} fill="#a78bfa" stroke="#fff" strokeWidth={1.5}
-                  style={{ pointerEvents: 'all', cursor: 'grab' }} onPointerDown={e => beginDrag(e, ann, 'end')} />
+                {g.hasStart && (
+                  <circle cx={x1} cy={y1} r={6} fill="#a78bfa" stroke="#fff" strokeWidth={1.5}
+                    style={{ pointerEvents: 'all', cursor: 'grab' }} onPointerDown={e => beginDrag(e, ann, 'start')} />
+                )}
+                {g.hasEnd && g.hasStart && (
+                  <circle cx={x2} cy={y2} r={6} fill="#a78bfa" stroke="#fff" strokeWidth={1.5}
+                    style={{ pointerEvents: 'all', cursor: 'grab' }} onPointerDown={e => beginDrag(e, ann, 'end')} />
+                )}
               </>
             )}
           </svg>

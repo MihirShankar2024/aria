@@ -1,3 +1,83 @@
+# Adjust-while-placing for symbols (2026-12-11)
+
+Goal: size symbols while you place them instead of placing then fixing. A plain click keeps today's
+default; press + drag sizes the mark, with a live grey preview. Decisions (user): hairpin box height
+sets the mouth opening; repeats snap to barline + staff; endings snap to whole bars.
+
+| Mark | Gesture while placing |
+|---|---|
+| Crescendo / decrescendo | **Box**: drag corner to corner. Width = length, height = mouth opening, box's vertical middle = line. |
+| Trill ext., 8va, 8vb, pedal bracket | **Horizontal drag**: press = start, release = end; height locked to the press point. |
+| 1st / 2nd ending | **Bar drag**: snaps from the start barline of the press bar to the end barline of the release bar. Click = that one bar. |
+| Glissando | **Free drag**: press = start note, release = end note (any angle). |
+| Arpeggio | **Vertical drag**: press at the top note, release at the bottom; height fits the span. |
+| Repeat begin / end | **Click only**: bar height by default, snaps to the nearest barline + centred on the staff. Dragging later re-snaps to the nearest barline. |
+| Everything else | Click (as now). |
+
+## Steps
+- [x] `annotationSpawn.ts`: `spawnGesture(entry)` + pure `annotationFromDrag` (beat-anchored), `snapBarGlyph`.
+- [x] Types + reducer: `LineAnnotation.opening?`; `SET_HAIRPIN_OPENING` action.
+- [x] `lineShapes.ts`: hairpins use `opening` when set (default 16px unchanged); `hairpinOpening` helper.
+- [x] `AnnotationsLayer`: faded `draft` prop; square lip handle on a hairpin's open end (sharpshooter).
+- [x] `useAnnotationPlacingDrag` hook shared by StaffCanvas + GrandStaffCanvas (window-level, Escape cancels).
+- [x] Repeats: `lib/annotations/barGlyph.ts` — staff-height default (`BAR_GLYPH_SCALE`), x/y snapped at
+      render time from `MarkSurface` (new `rightX`/`noteStartX`), ink-measured in Chrome. Click and
+      drag-release go to the nearest barline.
+- [x] Layout: `StaffSpec.repeatBeginIds`; a signature bar with a begin repeat gets `BEGIN_REPEAT_ROOM`
+      after its signatures (notes move right, note area kept). Plain bars untouched.
+- [x] Print: repeats at staff height (skip PRINT_GLYPH_SCALE); hairpin `opening` via shared buildLineShape.
+- [x] Tests: `placingDrag.test.ts` (15), `engrave/barGlyph.print.test.ts` (4). 329/329, `npm run build` OK.
+- [x] Browser (Chrome, headless): every gesture + preview, click defaults, repeats flush on barlines at
+      staff height (incl. clef bar), lip handle, repeat drag re-snap, page view.
+
+## Review
+- Hook attaches its window listeners synchronously in `begin`: the first version used an effect and a
+  fast press-drag-release could finish before it registered (seen in testing: a lost crescendo).
+- Plain bars have a non-zero note-start offset (VexFlow stave padding) — room is applied only above a
+  bare stave's offset; the first version widened plain bars and pushed the repeat off the barline.
+- Not driven in the browser: grand staff (same code path as the single staff, via the shared hook).
+- Repeats placed before this change keep their old size; MusicXML hairpin `spread` still not exported.
+
+---
+
+# Page view: features that cross onto the next line (2026-12-11)
+
+Root cause: page view draws one canvas per system, each seeing only its slice of measures, and
+the keyboard cursor is local state in one canvas. Anything that steps past the slice stops.
+
+- [x] `cursorRelay.ts`: handoff type, `landInMeasure` (shared landing rules), `isRealPointerMove`
+- [x] ScoreEditor: one pending handoff, passed to page-mode canvases as `cursorRelay`
+- [x] Both canvases: crossings (→ / ← / auto-advance on full bar) go through `moveCursorToMeasure`,
+      which hands off to the next/previous system when the bar isn't drawn here
+- [x] Both canvases: cursor remembers its bar by id; when re-pagination moves that bar to another
+      system (bars widen as you type), hand it off instead of stranding it
+- [x] Adopting canvas claims the keyboard and scrolls its system into view
+- [x] Mouse ownership: mousemove re-claims the keyboard; ignore mousemoves with no pointer motion
+      (scroll-induced) so the scroll doesn't cancel the handoff
+- [x] Paste: plan against the whole part, not the system slice (was "Not enough space")
+- [x] AI cursor: only the canvas that held the cursor reports null (others were overwriting it)
+- [x] Verify: unit tests for landInMeasure; build; lint no new errors; drive in browser
+
+## Review (2026-12-11)
+- Verified in headless Chrome, page view: auto-advance fills line 1 and continues on line 2; → / ←
+  cross the line break both ways; filling the last bar with 16ths re-flowed it onto a new line and
+  the cursor followed (overflow went into the next bar, no "Doesn't fit" toasts); short viewport
+  scrolls the next line into view; paste split 2 beats + 2 beats across the break (was rejected).
+- Scroll mode re-checked: auto-advance across 6 bars + auto-scroll, ← across barlines, chord-add.
+- 310/310 tests (8 new in cursorRelay.test.ts). Lint: no new errors except one set-state-in-effect
+  in each adoption effect (same pattern as the existing reflow effect). `tsc -b` errors remaining are
+  in AnnotationsLayer.tsx — another session's in-progress annotation work, not this change.
+- Not diffed against HEAD in-browser (another session was editing the same files, so no stash).
+
+- [x] Follow-up: tie/slur drag across the line break (`tieSpan.tsx`). Leaving the source system
+      mid-drag posts the drag's start to ScoreEditor instead of abandoning it; the same part's canvas
+      under the pointer locks onto its nearest head and commits against the whole part on release;
+      back on the source system it resumes as an ordinary drag; release elsewhere cancels. Preview is
+      the two engraved halves. Grand staff: stays on the source's stave.
+      Verified in Chrome: forward tie line 1 → line 2 (one engraved half per line), backward slur
+      line 2 → line 1, drag out and back (normal in-line slur), release in the page gap (nothing
+      added, no stray preview). 325/325 tests; lint counts unchanged.
+
 # PDF export — MuseScore-style engraving (plan: ~/.claude/plans/i-want-to-work-indexed-tower.md)
 
 Editor must not change. Print gets its own engraver + sizing profile.
@@ -26,6 +106,38 @@ Editor must not change. Print gets its own engraver + sizing profile.
 - Follow-up: glyphs were ~70% size (VexFlow sizes for 10px spaces, Aria uses 14px). Print now runs
   inside `withGlyphScale(1.4)` (renderer.ts) — noteheads fill a space, stems 3.5sp. Editor unchanged
   (test asserts editor SVG identical after a print, and MetricsDefaults/STEM_HEIGHT restored).
+
+## PDF audit backlog (2026-12-11) — from rendering 5 stress scores in Chrome
+All fixed 2026-12-11 (tests: src/lib/export/engrave/fixes.test.ts), except where noted.
+- [x] P1 Ties/slurs across a system/page break → half-curves via VexFlow's one-ended StaveTie
+      (`drawPartialTies`). Known gap: a slur spanning a whole middle system draws no middle piece.
+- [x] P1 Line marks across breaks → per-system pieces (`lineSegment` in marks.ts, `segment` in
+      buildLineShape). Auto gliss with an end on another system runs flat.
+- [x] P1 Beamed notes sized as flagged → `beamAwareExtents` (print profile only).
+- [x] P2 Text marks/labels → PRINT_TEXT_SCALE (editor 16px ↔ 11pt).
+- [x] P2 Scaled marks pushed away from the staff by their growth.
+- [x] P2 Courtesy key/time signatures at system end (`StaffSpec.courtesy`, layout reserves width).
+- [x] P2 Hairpin opening capped at 16px — SHARED with the editor (approved; editor hairpins changed).
+- [x] P3 Measure rests centred (print only).  - [x] "Violin II" → "Vln. II".
+- [ ] P3 Auto marks collide across kinds — left as is: consistent with the editor (user OK).
+- [x] P3 Glyph nudges scaled with print glyphs (`scaleGlyphNudges`).
+- [x] P3 Boxed measure number suppresses the automatic one.
+- [x] P3 `anchor.ref` recorded on place/move/stretch; print maps dx against it. Older marks fall back
+      to the scroll layout.
+- Open: a 7-staff system takes a page alone on Letter (vertical distances); revisit if wanted.
+
+### Follow-up (2026-12-11): editor page view + exact mark placement
+- [x] Editor page view draws half-ties/slurs and split line marks at system edges (same code as print).
+- [x] Hand-placed marks are BEAT-anchored (`anchor.at`, `endAt`; src/lib/annotations/beatAnchor.ts).
+      Measured over beat 4: scroll 0.00sp, page view was −0.96sp → 0.00sp, print was −0.58sp → 0.00sp.
+- [x] Removed print's push-away offset and glyph-nudge scaling (both moved marks off the editor's spot).
+- [x] Print keeps each glyph's ink centre where the editor's is (Bravura ink isn't em-centred).
+- Legacy marks (no `at`) are assumed placed in continuous view; one placed in page view before this
+  change may shift until it is dragged once.
+Verified OK: chords/clusters, all accidentals + key cancellations, dots, rests, 2 voices,
+articulations (all 11), alto clef, ledger lines, tuplets (3,5, nested, voice 2), cross-part
+polyrhythm alignment, meter/key/tempo changes, grand staff brace, repeats/segno/coda glyphs,
+pedal marks, grace/tremolo/arpeggio glyphs.
 
 ---
 

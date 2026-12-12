@@ -318,13 +318,15 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
         const ann = draft.parts.find(p => p.id === action.partId)?.annotations?.find(a => a.id === action.id)
         // A user drag bakes a concrete position → drop auto-placement + event anchors so the mark
         // becomes a normal manual mark (it no longer follows note geometry).
-        if (ann) ann.anchor = { measureId: action.anchor.measureId, dx: action.anchor.dx, dy: action.anchor.dy }
+        if (ann) ann.anchor = { measureId: action.anchor.measureId, dx: action.anchor.dx, dy: action.anchor.dy, ...(action.anchor.at ? { at: action.anchor.at } : {}) }
         break
       }
       case 'STRETCH_ANNOTATION': {
         const ann = draft.parts.find(p => p.id === action.partId)?.annotations?.find(a => a.id === action.id)
         if (ann && ann.kind === 'line') {
           ann.endDX = action.endDX; ann.endDY = action.endDY
+          // The end's rhythmic position in the layout the user stretched it in (see BeatAt).
+          ann.endAt = action.endAt
           ann.anchor.auto = false; ann.endEventId = undefined; ann.endPitchId = undefined
         }
         break
@@ -332,6 +334,11 @@ export function scoreReducer(score: Score, action: ScoreAction): Score {
       case 'SCALE_ANNOTATION': {
         const ann = draft.parts.find(p => p.id === action.partId)?.annotations?.find(a => a.id === action.id)
         if (ann && ann.kind === 'glyph') { ann.scaleX = action.scaleX; ann.scaleY = action.scaleY }
+        break
+      }
+      case 'SET_HAIRPIN_OPENING': {
+        const ann = draft.parts.find(p => p.id === action.partId)?.annotations?.find(a => a.id === action.id)
+        if (ann && ann.kind === 'line' && (ann.lineType === 'cresc' || ann.lineType === 'decresc')) ann.opening = action.opening
         break
       }
       case 'UPDATE_TEXT_ANNOTATION': {

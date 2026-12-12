@@ -11,7 +11,8 @@
  */
 import { Renderer, StaveConnector, type Stave } from 'vexflow'
 import type { Score } from '../../../types/score'
-import { drawStaffInto, sliceStaffSpec, STAFF_SPACE_PX, type DrawnStaff, type MeasureRange, type SystemLayout } from '../../vexflow/renderer'
+import { drawStaffInto, headCenterOffset, sliceStaffSpec, STAFF_SPACE_PX, type DrawnStaff, type MeasureRange, type SystemLayout } from '../../vexflow/renderer'
+import { measuredHeadOffset, surfaceFromLayout } from '../../annotations/beatAnchor'
 import type { StaffGroup } from '../../vexflow/staffSpecs'
 import { drawMark, markBounds, resolveMarks, type PlacedMark } from './marks'
 import { PRINT_STYLE, PRINT_TEXT, pt, sp } from './profile'
@@ -35,8 +36,6 @@ export interface EngraveSystemInput {
   measureNumber: boolean
   /** Close with a final barline (the score's last system). */
   isLast: boolean
-  /** The editor's scroll-mode layout, where hand-placed marks were positioned. */
-  editorLayout: SystemLayout
 }
 
 export interface EngravedSystem {
@@ -60,6 +59,8 @@ interface Row {
   sigMeasures?: ReturnType<typeof sliceStaffSpec>['measures']
   annotations: NonNullable<StaffGroup['staves'][number]['part']['annotations']>
   ties: NonNullable<StaffGroup['staves'][number]['part']['ties']>
+  /** The staff's whole part (display space): lines and ties are followed across systems with it. */
+  partMeasures: StaffGroup['staves'][number]['spec']['measures']
 }
 
 /** Ink extent of a drawn staff relative to its own top and bottom lines. */
@@ -137,6 +138,7 @@ export function engraveSystem(input: EngraveSystemInput): EngravedSystem {
         sigMeasures: group.type === 'grand' && indexInGroup === 1 ? treble?.measures : undefined,
         annotations: st.part.annotations ?? [],
         ties: st.part.ties ?? [],
+        partMeasures: st.spec.measures,
       })
     })
   })
@@ -158,6 +160,9 @@ export function engraveSystem(input: EngraveSystemInput): EngravedSystem {
       sigMeasures: row.sigMeasures,
       finalBarline: final && input.isLast,
       carriedTimeSig: row.spec.carriedTimeSig,
+      courtesy: row.spec.courtesy,
+      centerMeasureRests: true,
+      partialTiesFrom: row.partMeasures.flatMap(m => m.notes),
     })
 
   const marksFor = (row: Row, drawn: DrawnStaff, staveY: number): PlacedMark[] => {
@@ -166,14 +171,20 @@ export function engraveSystem(input: EngraveSystemInput): EngravedSystem {
     return resolveMarks({
       annotations: row.annotations,
       measures: row.spec.measures,
-      firstMeasureIndex: range.start,
+      partMeasures: row.partMeasures,
+      range,
       drawn,
+      // This system's own columns, with the notehead offset measured from the heads it drew.
+      surface: surfaceFromLayout(row.partMeasures, range.start, layout, x0,
+        measuredHeadOffset(drawn.notes, li => drawn.measures[li]?.noteStartX, layout, headCenterOffset())),
       staveY,
       topLineY: stave.getYForLine(0),
       bottomLineY: stave.getYForLine(4),
-      editorLayout: input.editorLayout,
     })
   }
+
+  const boxedAtStart = () =>
+    rows.some(r => r.annotations.some(a => a.kind === 'measureNumber' && a.anchor.measureId === r.spec.measures[0]?.id))
 
   // ── Pass 1: measure each staff's ink at y = 0 ────────────────────────────────
   const extents = rows.map(row => {
@@ -188,7 +199,7 @@ export function engraveSystem(input: EngraveSystemInput): EngravedSystem {
   if (extents.length > 0) {
     const e = extents[0]
     const tempo = e.hasTempo ? Math.max(sp(2.5), e.above + sp(1.5)) + pt(PRINT_TEXT.tempoPt) * 0.8 : 0
-    const number = input.measureNumber ? sp(2) + pt(PRINT_TEXT.measureNumberPt) * 0.8 : 0
+    const number = input.measureNumber && !boxedAtStart() ? sp(2) + pt(PRINT_TEXT.measureNumberPt) * 0.8 : 0
     e.above = Math.max(e.above, tempo, number)
   }
 
@@ -276,9 +287,10 @@ export function engraveSystem(input: EngraveSystemInput): EngravedSystem {
     svg.appendChild(name)
   })
 
-  // Measure number above the system's first barline.
+  // Measure number above the system's first barline — unless the user boxed that measure's number
+  // themselves, which would print it twice.
   const firstMeasure = rows[0]?.spec.measures[0]
-  if (input.measureNumber && firstMeasure) {
+  if (input.measureNumber && firstMeasure && !boxedAtStart()) {
     svg.appendChild(textEl(doc, {
       x: x0, y: -sp(2),
       'font-family': PRINT_TEXT.family, 'font-size': pt(PRINT_TEXT.measureNumberPt), fill: '#000',

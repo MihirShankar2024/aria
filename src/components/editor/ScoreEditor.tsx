@@ -27,9 +27,10 @@ import { exportScore } from '../../lib/export'
 import { PAGE_SIZES, pageContentWidth, type PageSizeId } from '../../lib/export/pageSize'
 import { PlaybackBar } from '../playback/PlaybackBar'
 import { PlaybackComet } from '../playback/PlaybackComet'
-import { buildSystemLayout, sliceStaffSpec, type MeasureRange, type StaffSpec, type SystemLayout } from '../../lib/vexflow/renderer'
+import { buildSystemLayout, sliceStaffSpec, headCenterOffset, EDITOR_SYSTEM_X0, type MeasureRange, type StaffSpec, type SystemLayout } from '../../lib/vexflow/renderer'
 import { paginate } from '../../lib/vexflow/pagination'
-import { buildStaffSpecs } from '../../lib/vexflow/staffSpecs'
+import { buildStaffSpecs, staffGroupsFor } from '../../lib/vexflow/staffSpecs'
+import { deriveBeatAnchors, surfaceFromLayout } from '../../lib/annotations/beatAnchor'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
@@ -39,6 +40,8 @@ import { setClipboard } from './clipboard'
 import type { PendingRest } from './useDeleteTrail'
 import type { Part, Duration, Accidental, ArticulationType, NoteEvent, Tie, Annotation, VoiceNumber, Score, Measure, KeySig, TimeSig } from '../../types/score'
 import { scoreReducer } from '../../state/scoreReducer'
+import type { CursorHandoff, CursorRelay } from './cursorRelay'
+import type { TieSpan, TieSpanRelay } from './tieSpan'
 
 const EMPTY_TIES: Tie[] = []
 const EMPTY_ANNOTATIONS: Annotation[] = []
@@ -151,6 +154,38 @@ export function ScoreEditor() {
   // Layout mode: false (default) is the endless right-scrolling system; true wraps the score onto
   // pages, each holding one full stack of instruments. Session-only.
   const [pageView, setPageView] = useState(false)
+  // Page view draws one canvas per system, so a keyboard cursor stepping onto the next line moves
+  // between canvases: the one pending handoff, adopted by the canvas that draws its bar.
+  const [cursorHandoff, setCursorHandoff] = useState<CursorHandoff | null>(null)
+  const cursorRelay = useMemo<CursorRelay>(() => ({
+    pending: cursorHandoff,
+    send: setCursorHandoff,
+    accept: h => setCursorHandoff(cur => (cur === h ? null : cur)),
+  }), [cursorHandoff])
+  const changePageView = (on: boolean) => {
+    setPageView(on)
+    // An unadopted handoff must not be picked up by a later page-view session.
+    setCursorHandoff(null)
+  }
+  // Same story for a tie/slur drag that leaves the line it started on: its start, held until the
+  // button is released (see tieSpan.tsx).
+  const [tieSpan, setTieSpan] = useState<TieSpan | null>(null)
+  const tieSpanRelay = useMemo<TieSpanRelay>(() => ({
+    span: tieSpan,
+    begin: setTieSpan,
+    aim: target => setTieSpan(cur =>
+      !cur || (cur.target?.forward === target.forward && cur.target?.locked === target.locked) ? cur : { ...cur, target }),
+    end: () => setTieSpan(null),
+  }), [tieSpan])
+  // Released anywhere: the drag is over. A canvas that takes the release commits first — React's
+  // root listener runs before this window one.
+  const tieSpanning = tieSpan !== null
+  useEffect(() => {
+    if (!tieSpanning) return
+    const up = () => setTieSpan(null)
+    window.addEventListener('mouseup', up)
+    return () => window.removeEventListener('mouseup', up)
+  }, [tieSpanning])
   // Usable page width, measured from the score pane. 0 until the first layout effect runs.
   const [pageWidth, setPageWidth] = useState(0)
   // Paper size for page mode. 'fit' keeps the fluid, pane-width behaviour; a real size pins the
@@ -252,6 +287,24 @@ export function ScoreEditor() {
 
   // Scroll mode's layout: the whole piece as one endless system.
   const systemLayout = useMemo(() => buildSystemLayout(staffSpecs), [staffSpecs])
+
+  // Hand-placed marks made before beat anchors existed only know their px offset in the scroll
+  // layout. Derive their beat anchors from it, so page mode (and print) place them on the right
+  // beat. Scroll mode is unaffected: a derived anchor resolves back to exactly the stored px.
+  const derivedAnnotations = useMemo(() => {
+    const out = new Map<string, Annotation[]>()
+    const head = headCenterOffset()
+    for (const group of staffGroupsFor(score, transposedView)) {
+      for (const st of group.staves) {
+        const anns = st.part.annotations
+        if (!anns?.length) continue
+        out.set(st.part.id, deriveBeatAnchors(anns, surfaceFromLayout(st.spec.measures, 0, systemLayout, EDITOR_SYSTEM_X0, head)))
+      }
+    }
+    return out
+  }, [score, transposedView, systemLayout])
+  const anchoredAnnotations = (part: Part, source: Score): Annotation[] =>
+    (source === score ? derivedAnnotations.get(part.id) : undefined) ?? part.annotations ?? EMPTY_ANNOTATIONS
 
   // Page mode's layout: the same specs broken into page-width systems, each justified to the page.
   // Null in scroll mode, and while the page width is still unmeasured on the first paint.
@@ -1040,7 +1093,7 @@ export function ScoreEditor() {
           transposedView={transposedView}
           onTransposedViewChange={setTransposedView}
           pageView={pageView}
-          onPageViewChange={setPageView}
+          onPageViewChange={changePageView}
           selectedNoteCount={selectedNoteIds.size}
           onDeleteSelected={deleteSelectedNotes}
           onMakeTuplet={makeSelectedTuplet}
@@ -1097,7 +1150,7 @@ export function ScoreEditor() {
                 initialTempo: opts.source.tempo,
                 tempoChanges: opts.source.tempoChanges,
                 ...(opts.system
-                  ? { systemLayout: opts.system.layout, pageMode: true, scrollSync: undefined }
+                  ? { systemLayout: opts.system.layout, pageMode: true, scrollSync: undefined, cursorRelay, tieSpanRelay }
                   : {}),
               }
               // Page mode hands each canvas a self-contained slice: its own measures, plus the
@@ -1173,8 +1226,11 @@ export function ScoreEditor() {
                     <GrandStaffCanvas
                       treblePart={opts.system ? slicedPart(group.treble, treble.measures) : group.treble}
                       bassPart={opts.system ? slicedPart(group.bass, bass.measures) : group.bass}
-                      trebleAnnotations={group.treble.annotations ?? EMPTY_ANNOTATIONS}
-                      bassAnnotations={group.bass.annotations ?? EMPTY_ANNOTATIONS}
+                      trebleAnnotations={anchoredAnnotations(group.treble, opts.source)}
+                      bassAnnotations={anchoredAnnotations(group.bass, opts.source)}
+                      fullTrebleMeasures={opts.system ? group.treble.measures : undefined}
+                      fullBassMeasures={opts.system ? group.bass.measures : undefined}
+                      measureOffset={opts.system?.range.start ?? 0}
                       timeSig={treble.timeSig}
                       keySig={treble.keySig}
                       {...commonCanvasProps}
@@ -1204,11 +1260,13 @@ export function ScoreEditor() {
                     partId={part.id}
                     instrument={part.instrument}
                     measures={measures}
+                    fullMeasures={opts.system ? part.measures : undefined}
+                    measureOffset={opts.system?.range.start ?? 0}
                     timeSig={timeSig}
                     keySig={keySig}
                     clef={part.clef}
                     ties={part.ties ?? EMPTY_TIES}
-                    annotations={part.annotations ?? EMPTY_ANNOTATIONS}
+                    annotations={anchoredAnnotations(part, opts.source)}
                     {...commonCanvasProps}
                     {...canvasOverrides}
                     selectionSourceId={selectionSourceId(part.id)}

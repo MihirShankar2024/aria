@@ -36,6 +36,14 @@ export const sp = (spaces: number): number => spaces * STAFF_SPACE_PX
 /** Physical points on paper → virtual px (so text prints at its true size after scaling). */
 export const pt = (points: number): number => (points * 96) / 72 / PRINT_SCALE
 
+/**
+ * Size multiplier for the editor's text marks on paper. Editor text is sized in screen px against a
+ * 14px staff space; at the page scale its 16px default would print at ~5.6pt. Mapping that default
+ * to MuseScore's 11pt expression text keeps every text mark's relative size (a 22px heading prints
+ * at ~15pt, an 18px tempo at ~12pt) while making them readable.
+ */
+export const PRINT_TEXT_SCALE = pt(11) / 16
+
 /** Millimetres on paper → virtual px. */
 export const mm = (millimetres: number): number => (millimetres * PX_PER_MM) / PRINT_SCALE
 
@@ -98,5 +106,6 @@ export const PRINT_SPACING: SpacingProfile = Object.freeze({
   notePad: sp(1.3),
   postDecorPad: sp(1.2),
   decorAllowance: false,
+  beamAwareExtents: true,
   durationUnit: sp(3.6),
 })

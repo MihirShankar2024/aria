@@ -21,6 +21,13 @@ installFakeCanvas()
  */
 const drawn = (el: HTMLElement) => el.innerHTML.replace(/vf-auto\d+/g, 'vf-auto')
 
+/**
+ * Layout geometry as it stood when this snapshot was taken. `onset` and `headCx` were added to
+ * NoteGeometry later (for beat-anchored marks); they are new data, not a change to existing
+ * geometry, so they are left out — everything else must match exactly.
+ */
+const geometry = (layout: unknown) => JSON.stringify(layout, (k, v) => (k === 'onset' || k === 'headCx' ? undefined : v))
+
 describe('editor staff rendering (characterization)', () => {
   const score = buildExportFixture()
   const tpt = score.parts.find(p => p.id === 'tpt')!
@@ -40,7 +47,7 @@ describe('editor staff rendering (characterization)', () => {
       tempoChanges: score.tempoChanges,
     })
     expect(drawn(container)).toMatchSnapshot('svg')
-    expect(JSON.stringify(layout)).toMatchSnapshot('layout')
+    expect(geometry(layout)).toMatchSnapshot('layout')
   })
 
   it('renderStaff with a shared system layout is unchanged', () => {
@@ -59,7 +66,7 @@ describe('editor staff rendering (characterization)', () => {
       previewIds: new Set(['n2']),
     })
     expect(drawn(container)).toMatchSnapshot('svg')
-    expect(JSON.stringify(layout)).toMatchSnapshot('layout')
+    expect(geometry(layout)).toMatchSnapshot('layout')
   })
 
   it('renderGrandStaff output is unchanged', () => {
@@ -76,6 +83,6 @@ describe('editor staff rendering (characterization)', () => {
       tempoChanges: score.tempoChanges,
     })
     expect(drawn(container)).toMatchSnapshot('svg')
-    expect(JSON.stringify(layout)).toMatchSnapshot('layout')
+    expect(geometry(layout)).toMatchSnapshot('layout')
   })
 })

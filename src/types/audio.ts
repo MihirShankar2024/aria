@@ -31,4 +31,6 @@ export interface PitchEvent {
   startTime: number         // seconds
   endTime: number           // seconds
   amplitude: number         // 0–1 confidence / velocity
+  cents?: number            // median deviation of the sung pitch from midiNote, in cents (may exceed ±50 when the singer is off/drifting)
+  reattack?: boolean        // the detector saw a fresh attack at startTime: never merge into a same-pitch predecessor
 }

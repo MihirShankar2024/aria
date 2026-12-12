@@ -78,6 +78,24 @@ the keyboard cursor is local state in one canvas. Anything that steps past the s
       line 2 → line 1, drag out and back (normal in-line slur), release in the page gap (nothing
       added, no stray preview). 325/325 tests; lint counts unchanged.
 
+## Review (implemented 2026-12-11)
+Built per the approved plan. All of steps 1–6 done; 391 tests green; `tsc -b` + `pnpm build` clean; new files lint-clean.
+- Pure core in `src/lib/transcription/`: rhythm (beat-hierarchy note splitter), spell (key-aware + bar accidental
+  memory), notate/readBeatEvents (BeatEvents ⇄ bars, round-trip tested), clean, quantize, ripple, pipeline.
+- Capture: `useTranscriptionCapture` (AudioWorklet PCM on Tone's clock, click via `lib/audio/metronome.ts`, 60 s cap,
+  upload), worker bundled model + monophonic decode + cents. Preview audio `lib/audio/preview.ts` (no Transport).
+- UI: Transcribe pill docked left of Ask Aria; `TranscriptionDialog` (setup → record → review on a real StaffCanvas
+  with local undo) → placement mode (Insert-mode gaps, "Insert here") → `dispatchBatch` (one undo). Esc / × returns to
+  the popup with the notes; other tools suspend placement.
+- E2E (Playwright, dev + prod build): synthesized flat/jittered/vibrato scale upload → 8 clean quarters; fake-mic
+  record with count-in; Esc restore; shortcut guard; ripple between existing notes; ⌘Z restores.
+Found & fixed along the way: basic-pitch must be pre-bundled (was optimizeDeps-excluded → "module is not defined");
+tfjs 3.21 `!window` crash in workers (`workers/tfjsWorkerShim.ts`); StaffCanvas `tempoChanges = []` default caused an
+infinite layout loop for callers that omit it (now a stable constant).
+Deviations: placement ghost is an "Insert here" label rather than a length bracket; spec examples were internally
+inconsistent, so rhythm rules are documented in rhythm.ts (incl. "8 q 8" syncopation exception).
+Not verifiable headlessly: real-voice accuracy and click/latency alignment — needs a human singing test.
+
 # PDF export — MuseScore-style engraving (plan: ~/.claude/plans/i-want-to-work-indexed-tower.md)
 
 Editor must not change. Print gets its own engraver + sizing profile.

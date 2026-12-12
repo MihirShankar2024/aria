@@ -23,6 +23,7 @@ import type { Measure, Note, Pitch, TimeSig, KeySig, Tie, Clef, NoteEvent, Glyph
 import { measureCapacity, measureCapacityR, measureBeatCount, occupiedVoices, voiceEvents, effectiveTimeSigAt, eventBeatsR, displayTupletRatio } from '../beats'
 import { type Rational, r as rat, add as radd, key as rkey, toFloat } from '../rational'
 import { newPitchId } from '../pitch'
+import { LEDGER_REACH, LINE_SPACING } from './hitTest'
 import { samePitch } from '../ties'
 import { computeCurvePlacement } from './curvePlacement'
 import { BEGIN_REPEAT_ROOM } from '../annotations/barGlyph'
@@ -323,21 +324,40 @@ function preferredWidth(min: number, sp: SpacingProfile, durationWidth = 0): num
   return Math.max(preferred, Math.ceil(min))
 }
 
-// Faint guide lines two positions above and below the staff, so high/low notes
-// are easy to aim at. Drawn directly on the VexFlow SVG context after the stave.
-function drawLedgerGuides(ctx: ReturnType<InstanceType<typeof Renderer>['getContext']>, stave: Stave): void {
+// Faint guide lines above and below the staff, so high/low notes are easy to aim at: the first
+// three ledger positions always, at a light tint. The rest, out to the reachable limit
+// (LEDGER_REACH), are fainter and grouped per side as <g class="vf-guides-far-{above|below}-{key}">;
+// they start hidden and the editor reveals one side while the cursor is out there (see
+// farGuideZone / index.css). `maxAbove`/`maxBelow` cap the count where another stave sits close
+// (grand staff inner gap), so the two staves' guides never interleave.
+const NEAR_GUIDES = 3
+function drawLedgerGuides(
+  ctx: ReturnType<InstanceType<typeof Renderer>['getContext']>,
+  stave: Stave,
+  { maxAbove = LEDGER_REACH, maxBelow = LEDGER_REACH, key = 0 }: { maxAbove?: number; maxBelow?: number; key?: number } = {},
+): void {
   const x1 = stave.getNoteStartX()
   const x2 = stave.getX() + stave.getWidth()
-  const lines = [-1, -2, -3, 5, 6, 7]
-  ctx.save()
-  ctx.setLineWidth(1)
-  ctx.setStrokeStyle('rgba(0,0,0,0.22)')
-  for (const ln of lines) {
+  const stroke = (ln: number) => {
     const y = stave.getYForLine(ln)
     ctx.beginPath()
     ctx.moveTo(x1, y)
     ctx.lineTo(x2, y)
     ctx.stroke()
+  }
+  ctx.save()
+  ctx.setLineWidth(1)
+  ctx.setStrokeStyle('rgba(0,0,0,0.22)')
+  for (let k = 1; k <= NEAR_GUIDES; k++) {
+    if (k <= maxAbove) stroke(-k)
+    if (k <= maxBelow) stroke(4 + k)
+  }
+  ctx.setStrokeStyle('rgba(0,0,0,0.08)')
+  for (const [side, max, line] of [['above', maxAbove, (k: number) => -k], ['below', maxBelow, (k: number) => 4 + k]] as const) {
+    if (max <= NEAR_GUIDES) continue
+    ctx.openGroup(`guides-far-${side}-${key}`)
+    for (let k = NEAR_GUIDES + 1; k <= max; k++) stroke(line(k))
+    ctx.closeGroup()
   }
   ctx.restore()
 }
@@ -1536,6 +1556,8 @@ function getTempoAtMeasure(
 
 export const GRAND_TREBLE_Y = 36
 export const GRAND_BASS_Y = 284   // gap between staves ~192px
+// Guides each grand stave may draw into the shared inner gap: up to (not past) its midpoint.
+const GRAND_INNER_GUIDES = Math.min(LEDGER_REACH, Math.floor((GRAND_BASS_Y - GRAND_TREBLE_Y - 4 * LINE_SPACING) / 2 / LINE_SPACING))
 export const GRAND_STAFF_HEIGHT = 456
 
 export interface GrandStaffLayout {
@@ -1670,8 +1692,8 @@ export function renderGrandStaff({
 
     trebleStave.setContext(ctx).draw()
     bassStave.setContext(ctx).draw()
-    drawLedgerGuides(ctx, trebleStave)
-    drawLedgerGuides(ctx, bassStave)
+    drawLedgerGuides(ctx, trebleStave, { maxBelow: GRAND_INNER_GUIDES })
+    drawLedgerGuides(ctx, bassStave, { maxAbove: GRAND_INNER_GUIDES, key: 1 })
 
     // Brace + barline connector on first measure.
     if (idx === 0) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { renderStaff, headCenterOffset, EDITOR_SYSTEM_X0, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
+import { renderStaff, headCenterOffset, EDITOR_SYSTEM_X0, STAFF_HEIGHT, type StaffLayout, type NoteGeometry, type SystemLayout } from '../../lib/vexflow/renderer'
 import { staffYToPitch, staffStepToY, noteHasPitchAtStaffY, STAVE_TOP_OFFSET, LINE_SPACING } from '../../lib/vexflow/hitTest'
 import { measureBeatCount, isMeasureFull, measureRemainingBeats, noteBeatDuration, incompleteVoices, effectiveTimeSigAt } from '../../lib/beats'
 import type { TupletSpec } from './PolyrhythmPicker'
@@ -27,8 +27,12 @@ import type { PartContext, PlacementAnchor } from '../../lib/editing/types'
 import type { CatalogEntry } from '../../lib/annotations/catalog'
 import { landInMeasure, landingFor, isRealPointerMove, CURSOR_SLOT_INSET, type CursorLanding, type CursorRelay } from './cursorRelay'
 import { TieArcPreview, type TieSpanRelay } from './tieSpan'
+import { useStaffVScroll, clampStepsDown, farGuideZone } from './useStaffVScroll'
+import { StaffVScrollbar } from './StaffVScrollbar'
 
 const EMPTY_ANNOTATIONS: Annotation[] = []
+// Stable default: `tempoChanges` feeds the layout effect's deps, so a fresh `[]` per render loops.
+const EMPTY_TEMPO_CHANGES: { measureNumber: number; tempo: number }[] = []
 
 const STAVE_Y = 48
 const DOT_R = 7
@@ -62,7 +66,9 @@ const PLACE_DRAG_TOLERANCE_PX = 4  // px — press-and-release within this count
 const STAVE_TOP_Y    = STAVE_Y + STAVE_TOP_OFFSET
 const STAVE_BOTTOM_Y = STAVE_TOP_Y + 4 * LINE_SPACING
 const CARD_PAD_X = 16  // px — the card's px-4 horizontal padding
-const CARD_PAD_Y = 32  // px — the card's py-8 vertical padding
+const CARD_PAD_Y = 32  // px — the staff viewport's py-8 vertical padding
+// In-staff vertical pan geometry (see useStaffVScroll): the reachable range is measured from these lines.
+const VSCROLL_GEOM = { topLineY: STAVE_TOP_Y, bottomLineY: STAVE_BOTTOM_Y, svgHeight: STAFF_HEIGHT, padY: CARD_PAD_Y }
 
 // Broom highlight box vertical offsets — tune these to align each rect with the actual glyph.
 const BROOM_KEY_SIG_DY  = 30  // key signature accidentals
@@ -149,6 +155,10 @@ interface StaffCanvasProps {
   onTieComplete?: () => void
   onFillComplete?: () => void
   onInsertComplete?: () => void
+  /** Transcription placement: Insert-mode gap picking, but a click hands the gap up instead of
+   *  opening the scratch staff (the caller ripple-inserts the transcribed melody there). */
+  isTranscribePlaceMode?: boolean
+  onTranscribePlace?: (partId: string, measureIndex: number, gapIndex: number) => void
   onPlaceFailed?: () => void
   onPasteFailed?: () => void
   /** Reports the keyboard cursor (insertion point) as a semantic location, for the AI's "act here". */
@@ -232,7 +242,7 @@ export function StaffCanvas({
   isFillMode,
   isDeleteMode,
   isBroomMode,
-  isInsertMode,
+  isInsertMode: insertModeProp,
   isSharpshooterMode = false,
   tupletEntry = false,
   tupletSpec = { played: 3, inSpaceOf: 2, baseDuration: 'eighth' },
@@ -243,7 +253,7 @@ export function StaffCanvas({
   onAnnotationSpawned,
   advanceOnPlace = true,
   initialTempo,
-  tempoChanges = [],
+  tempoChanges = EMPTY_TEMPO_CHANGES,
   systemLayout,
   fullMeasures,
   measureOffset = 0,
@@ -267,12 +277,17 @@ export function StaffCanvas({
   onTieComplete,
   onFillComplete,
   onInsertComplete,
+  isTranscribePlaceMode = false,
+  onTranscribePlace,
   onPlaceFailed,
   onPasteFailed,
   onCursorChange,
 }: StaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  // The vertically-clipped window the staff content pans inside (in-staff vertical scroll).
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const { offset: vOffset, ensureVisible, min: vMin, max: vMax, setOffset: setVOffset, viewHeight: vViewHeight } = useStaffVScroll(scrollRef, VSCROLL_GEOM)
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null)
   const [layout, setLayout] = useState<StaffLayout | null>(null)
   // Grey "held note/rest" glyph that rides the cursor in placement mode. Rendered
@@ -302,6 +317,8 @@ export function StaffCanvas({
   // rather than the native click, which a browser swallows when a trackpad press drifts.
   const placeDownRef = useRef<{ x: number; y: number } | null>(null)
   const [markedIds, setMarkedIds] = useState<Set<string>>(new Set())
+  // Transcription placement reuses Insert mode's gap picking wholesale (hover, marker, cursor).
+  const isInsertMode = insertModeProp || isTranscribePlaceMode
   const [insertHover, setInsertHover] = useState<InsertSession | null>(null)
   const [insertSession, setInsertSession] = useState<InsertSession | null>(null)
   const [scrollLeft, setScrollLeft] = useState(0)
@@ -312,6 +329,11 @@ export function StaffCanvas({
   // Keyboard adjustment: arrow keys nudge the cursor away from the raw mouse position.
   // Moving the mouse resets these back to null (mouse takes over again).
   const [keyboardCursor, setKeyboardCursor] = useState<KeyboardCursor | null>(null)
+  // Arrow keys can walk the cursor past the visible window: pan the staff to keep it in view.
+  const keyboardStepsDown = keyboardCursor?.stepsDown
+  useEffect(() => {
+    if (keyboardStepsDown !== undefined) ensureVisible(staffStepToY(keyboardStepsDown, STAVE_Y))
+  }, [keyboardStepsDown, ensureVisible])
   const keyboardCursorRef = useRef(keyboardCursor)
   keyboardCursorRef.current = keyboardCursor
 
@@ -675,12 +697,12 @@ export function StaffCanvas({
       switch (e.key) {
         case 'ArrowUp': {
           e.preventDefault()
-          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 }))
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: clampStepsDown(baseCursor.stepsDown - 1) }))
           break
         }
         case 'ArrowDown': {
           e.preventDefault()
-          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 }))
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: clampStepsDown(baseCursor.stepsDown + 1) }))
           break
         }
         case 'ArrowLeft': {
@@ -1246,15 +1268,17 @@ export function StaffCanvas({
     }
     const coords = getCoords(e)
     if (!coords) return
-    const panelHeight = containerRef.current?.clientHeight ?? e.currentTarget.clientHeight
-    if (coords.y <= PANEL_EDGE_DEADBAND_PX || coords.y >= panelHeight - PANEL_EDGE_DEADBAND_PX) {
+    // Deadband at the visible window's edges (the staff pans vertically inside it), so the
+    // cursor doesn't latch onto a far ledger line as the pointer leaves the card.
+    const vp = viewportRef.current?.getBoundingClientRect()
+    if (vp && (e.clientY <= vp.top + PANEL_EDGE_DEADBAND_PX || e.clientY >= vp.bottom - PANEL_EDGE_DEADBAND_PX)) {
       setHoverInfo(null)
       setKeyboardCursor(null)
       return
     }
     // Mouse moving resets any keyboard adjustment — mouse has priority again.
     setKeyboardCursor(null)
-    const stepsDown = Math.round((coords.y - STAVE_TOP_Y) / (LINE_SPACING / 2))
+    const stepsDown = clampStepsDown(Math.round((coords.y - STAVE_TOP_Y) / (LINE_SPACING / 2)))
     const snapY = staffStepToY(stepsDown, STAVE_Y)
     // In rest mode the cursor still follows the mouse vertically (purely visual —
     // pitch is irrelevant for rests), so it doesn't feel frozen on one line.
@@ -1450,7 +1474,7 @@ export function StaffCanvas({
     }
     // Alt cycles down to the lower voice (voice 2); otherwise the toolbar's active voice.
     const targetVoice: VoiceNumber = altKey ? 2 : activeVoice
-    const stepsDown = Math.round((y - STAVE_TOP_Y) / (LINE_SPACING / 2))
+    const stepsDown = clampStepsDown(Math.round((y - STAVE_TOP_Y) / (LINE_SPACING / 2)))
     const snapY = staffStepToY(stepsDown, STAVE_Y)
     // Polyrhythm entry: a click on a reserved placeholder rest fills that exact slot (so other
     // slots can be left as rests, like normal entry); otherwise reserve a fresh tuplet here.
@@ -1653,7 +1677,9 @@ export function StaffCanvas({
     if (isInsertMode) {
       if (insertSession) return
       const session = gapAtX(getMeasureIndexAtX(coords.x), coords.x)
-      if (session && measures[session.measureIndex]) { setInsertSession(session); setInsertHover(null) }
+      if (!session || !measures[session.measureIndex]) return
+      if (isTranscribePlaceMode) onTranscribePlace?.(partId, session.measureIndex + measureOffset, session.gapIndex)
+      else { setInsertSession(session); setInsertHover(null) }
       return
     }
 
@@ -1801,6 +1827,11 @@ export function StaffCanvas({
     return layoutMeasureMarks(annotations, { staff: { topY: STAVE_TOP_Y, bottomY: STAVE_BOTTOM_Y }, measures: measuresMap, events: eventsMap })
   }, [layout, measures, annotations])
 
+  // Far ledger guides fade in on the side the cursor (keyboard first, else mouse) has reached.
+  const farGuides = farGuideZone(
+    keyboardCursor?.stepsDown ?? (hoverInfo ? Math.round((hoverInfo.snapY - STAVE_TOP_Y) / (LINE_SPACING / 2)) : null),
+  )
+
   return (
     <div className="relative">
     <div
@@ -1809,7 +1840,7 @@ export function StaffCanvas({
       onScroll={() => { if (scrollRef.current) { scrollSync?.onScroll(scrollRef.current); setScrollLeft(scrollRef.current.scrollLeft) } }}
       className={
         `relative ${cardClassName ?? (pageMode ? 'bg-transparent' : 'bg-white')} rounded-lg px-4 ` +
-        `py-8 ${pageMode ? 'overflow-hidden' : 'overflow-x-auto'} block w-full select-none ` +
+        `${pageMode ? 'overflow-hidden' : 'overflow-x-auto'} block w-full select-none ` +
         (readOnly ? 'cursor-default' : isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
       }
       onClick={readOnly ? undefined : handleClick}
@@ -1819,8 +1850,12 @@ export function StaffCanvas({
       onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
       onMouseLeave={readOnly ? undefined : leaveStaff}
     >
-      <div className="relative inline-block">
-        <div ref={containerRef} />
+      {/* Vertical window: clips the panned content top/bottom (x stays visible so the card's own
+          horizontal scroll still works). Its py-8 is the old card padding, so at rest nothing moves. */}
+      <div ref={viewportRef} className="py-8 overflow-y-clip">
+      <div className="relative inline-block" data-far-guides={farGuides} style={vOffset ? { top: -vOffset } : undefined}>
+        {/* The SVG may draw past its own box (far ledger notes) into the viewport's padding. */}
+        <div ref={containerRef} data-staff-origin className="[&>svg]:overflow-visible" />
 
         {layout && (
           <AnnotationsLayer
@@ -2234,8 +2269,14 @@ export function StaffCanvas({
             }}
           >
             ⌄
+            {isTranscribePlaceMode && (
+              <span className="absolute left-5 top-0.5 whitespace-nowrap rounded bg-violet-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                Insert here
+              </span>
+            )}
           </div>
         )}
+      </div>
       </div>
 
       {/* Empty-track invitation — fades in and gently bobs in the white space to the
@@ -2290,13 +2331,17 @@ export function StaffCanvas({
       )}
     </div>
 
+      {!pageMode && (
+        <StaffVScrollbar offset={vOffset} min={vMin} max={vMax} viewHeight={vViewHeight} setOffset={setVOffset} />
+      )}
+
       {/* Scratch staff for the locked insertion point. Lives outside the
           horizontally-scrolling card so it can flow up into the page instead of
           being clipped by the card's top edge; it tracks horizontal scroll via scrollLeft. */}
       {isInsertMode && insertSession && measures[insertSession.measureIndex] && (
         <InsertStaff
           left={CARD_PAD_X - 4 + insertSession.anchorX - scrollLeft}
-          top={CARD_PAD_Y + STAVE_TOP_Y - 96 - 16}
+          top={CARD_PAD_Y + STAVE_TOP_Y - 96 - 16 - vOffset}
           capacity={measureRemainingBeats(measures[insertSession.measureIndex], effectiveTimeSigAt(measures, insertSession.measureIndex, timeSig))}
           timeSig={timeSig}
           keySig={keySig}

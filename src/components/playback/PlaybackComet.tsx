@@ -18,6 +18,11 @@ const TREBLE_TOP = staffTop(GRAND_TREBLE_Y) // grand staff, treble
 const BASS_TOP = staffTop(GRAND_BASS_Y)     // grand staff, bass
 const SINGLE_TOP = staffTop(48)             // lone staff (StaffCanvas STAVE_Y = 48)
 
+/** Client y of a card's SVG top: its `data-staff-origin` (which moves with in-staff vertical
+ * panning), falling back to the card's top padding. */
+const svgTopOf = (card: HTMLElement, cardRect: DOMRect): number =>
+  card.querySelector<HTMLElement>('[data-staff-origin]')?.getBoundingClientRect().top ?? cardRect.top + CARD_PY
+
 // Golden palette (RGB triplets so opacity can vary per layer). Tweak here to retune the theme.
 const GOLD = '251,191,36'         // amber-400 — the core glow
 const GOLD_BRIGHT = '253,230,138' // amber-200 — hot inner highlight
@@ -218,14 +223,18 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
       // Each lane is a comet height (`y`) plus the gutter it may claim for its hit strip.
       const laneGeom: { y: number; hitTop: number; hitBottom: number }[] = []
       const lineSpans: { top: number; bottom: number }[] = []
-      for (const { rect, kind } of rects) {
-        const svgTop = rect.top + CARD_PY
+      for (const { el, rect, kind } of rects) {
+        // The staff pans vertically inside its card, so measure the SVG's own origin.
+        const svgTop = svgTopOf(el, rect)
+        // Keep each line inside the card's visible window when the staff is panned.
+        const span = (top: number, bottom: number) =>
+          ({ top: Math.max(top, rect.top), bottom: Math.min(bottom, rect.bottom) })
         if (kind === 'grand') {
           // No comet through the grand-staff channel — just the vertical tracking lines.
-          lineSpans.push({ top: svgTop + TREBLE_TOP - GUIDE_EXT, bottom: svgTop + TREBLE_TOP + STAFF_SPAN + GUIDE_EXT })
-          lineSpans.push({ top: svgTop + BASS_TOP - GUIDE_EXT, bottom: svgTop + BASS_TOP + STAFF_SPAN + GUIDE_EXT })
+          lineSpans.push(span(svgTop + TREBLE_TOP - GUIDE_EXT, svgTop + TREBLE_TOP + STAFF_SPAN + GUIDE_EXT))
+          lineSpans.push(span(svgTop + BASS_TOP - GUIDE_EXT, svgTop + BASS_TOP + STAFF_SPAN + GUIDE_EXT))
         } else {
-          lineSpans.push({ top: svgTop + SINGLE_TOP - GUIDE_EXT, bottom: svgTop + SINGLE_TOP + STAFF_SPAN + GUIDE_EXT })
+          lineSpans.push(span(svgTop + SINGLE_TOP - GUIDE_EXT, svgTop + SINGLE_TOP + STAFF_SPAN + GUIDE_EXT))
         }
       }
       // The hit strip is a short band on the orb's own row, centred in the gutter: wide enough to
@@ -247,7 +256,7 @@ export function PlaybackComet({ status, getPlaybackVisual, scrollSync, mainRef, 
       // to, and it stays inside the card's own block instead of floating past its edge.
       if (laneGeom.length === 0 && rects.length > 0) {
         const { el, rect, kind } = rects[0]
-        const svgTop = rect.top + CARD_PY
+        const svgTop = svgTopOf(el, rect)
         // The staff's own guide lines start here — a grand staff's treble sits higher than a lone one.
         const guideTop = svgTop + (kind === 'grand' ? TREBLE_TOP : SINGLE_TOP) - GUIDE_EXT
         // The header lives outside the card, just above it — but not as a direct sibling (the

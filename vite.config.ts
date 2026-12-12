@@ -11,8 +11,9 @@ export default defineConfig({
   worker: {
     format: 'es',
   },
-  // Vite 8 natively supports top-level await and WASM in ES module workers
+  // Basic Pitch must be pre-bundled: its runtime deps (@tonejs/midi, tfjs) ship CommonJS/UMD,
+  // which a module worker can't load raw ("module is not defined").
   optimizeDeps: {
-    exclude: ['@spotify/basic-pitch'],
+    include: ['@spotify/basic-pitch'],
   },
 })

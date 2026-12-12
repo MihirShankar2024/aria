@@ -92,3 +92,9 @@ export function isRealPointerMove(e: MouseEvent): boolean {
   verdicts.set(e, moved)
   return moved
 }
+
+/** Count `e` as real pointer movement: a mousemove re-sent after an in-staff wheel scroll moved
+ * the content under the pointer — a deliberate mouse action, so the hover should follow it. */
+export function markRealPointerMove(e: MouseEvent): void {
+  verdicts.set(e, true)
+}

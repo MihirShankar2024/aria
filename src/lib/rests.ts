@@ -29,7 +29,7 @@ const REST_BY_UNITS: Record<number, { duration: Duration; dots: number }> = {
 }
 const DOTTED_UNITS = new Set([12, 6, 3])
 
-function isCompound(timeSig: TimeSig): boolean {
+export function isCompound(timeSig: TimeSig): boolean {
   return timeSig.beatType === 8 && timeSig.beats % 3 === 0 && timeSig.beats >= 6
 }
 
@@ -76,7 +76,7 @@ function beatSubFactors(beatUnits: number, compound: boolean): number[] {
  * Metric grid: maps each boundary position (in sixteenth units) to its level.
  * Lower level = stronger boundary. The measure start is level 0.
  */
-function buildGrid(timeSig: TimeSig): { grid: Map<number, number>; capacityUnits: number } {
+export function buildGrid(timeSig: TimeSig): { grid: Map<number, number>; capacityUnits: number } {
   const capacityUnits = Math.round(measureCapacity(timeSig) * U)
   const compound = isCompound(timeSig)
   const nBeats = compound ? timeSig.beats / 3 : timeSig.beats
@@ -102,7 +102,7 @@ function buildGrid(timeSig: TimeSig): { grid: Map<number, number>; capacityUnits
 
 // Strongest (lowest-level) grid boundary strictly inside (start, end).
 // Ties resolve to the earliest position.
-function strongestInterior(
+export function strongestInterior(
   grid: Map<number, number>,
   start: number,
   end: number,

@@ -220,3 +220,11 @@ body {
     display: block;
   }
 }
+
+/* Far ledger guides (renderer drawLedgerGuides): hidden until the cursor reaches that side of a
+   stave; the staff canvas sets data-far-guides="{above|below}-{stave}" (see farGuideZone). */
+[class^="vf-guides-far-"] { opacity: 0; transition: opacity 150ms ease; }
+[data-far-guides="above-0"] .vf-guides-far-above-0,
+[data-far-guides="below-0"] .vf-guides-far-below-0,
+[data-far-guides="above-1"] .vf-guides-far-above-1,
+[data-far-guides="below-1"] .vf-guides-far-below-1 { opacity: 1; }

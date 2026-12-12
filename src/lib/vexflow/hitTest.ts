@@ -5,6 +5,8 @@ import { newPitchId } from '../pitch'
 // y + spaceAboveStaffLn * lineSpacing = y + 4*12 = y + 48
 export const VEXFLOW_HEADROOM = 4    // spaceAboveStaffLn (VexFlow default)
 export const LINE_SPACING = 14       // px between staff lines
+/** How many ledger lines beyond the staff are reachable (above the top line and below the bottom). */
+export const LEDGER_REACH = 8
 export const STAVE_TOP_OFFSET = VEXFLOW_HEADROOM * LINE_SPACING  // 48px
 
 // ── Treble clef ──────────────────────────────────────────────────────────────

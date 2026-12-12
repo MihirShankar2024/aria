@@ -20,6 +20,10 @@ import { AddInstrumentButton } from './AddInstrumentButton'
 import { RemoveTrackDialog, MeasuresDialog } from './TrackDialogs'
 import { FileMenu } from './FileMenu'
 import { ExportDialog } from './ExportDialog'
+import { TranscribeButton } from '../transcription/TranscribeButton'
+import { TranscriptionDialog } from '../transcription/TranscriptionDialog'
+import { planRippleInsert, type RippleRefusal } from '../../lib/transcription/ripple'
+import type { BeatEvent } from '../../lib/transcription/types'
 import { loadPrintFonts, printWhenReady, setPrintPageSize } from '../../lib/export/print'
 import { engraveScore, type PrintPage } from '../../lib/export/engrave'
 import { PrintDocument } from './PrintDocument'
@@ -252,6 +256,15 @@ export function ScoreEditor() {
   const [removeTarget, setRemoveTarget] = useState<{ partId: string; name: string } | null>(null)
   const [addMeasuresOpen, setAddMeasuresOpen] = useState(false)
   const scrollSync = useScrollSync()
+  // Transcription: the popup, then Insert-style placement of the approved melody. The dialog stays
+  // mounted (its key resets it after a successful insert); cancelling placement reopens it on the
+  // approved notes (`transcribeRestore`).
+  const [transcribeOpen, setTranscribeOpen] = useState(false)
+  const [transcribeKey, setTranscribeKey] = useState(0)
+  const [transcribePlacing, setTranscribePlacing] = useState<BeatEvent[] | null>(null)
+  const [transcribeRestore, setTranscribeRestore] = useState<BeatEvent[] | null>(null)
+  const [aiPanelOpen, setAiPanelOpen] = useState(false)
+  const [transcribeInstrument, setTranscribeInstrument] = useState('piano')
 
   // Optimistic preview: fold the AI's staged (unaccepted) actions onto a throwaway copy of the
   // score. While a review is pending this is the "AI version" — rendered as gold track clones
@@ -420,6 +433,10 @@ export function ScoreEditor() {
   isSelectModeRef.current = isSelectMode
   const selectedNoteIdsRef = useRef(selectedNoteIds)
   selectedNoteIdsRef.current = selectedNoteIds
+  const transcribeOpenRef = useRef(transcribeOpen)
+  transcribeOpenRef.current = transcribeOpen
+  const transcribePlacingRef = useRef(transcribePlacing)
+  transcribePlacingRef.current = transcribePlacing
 
   // Drag-move of a selection: shift every selected notehead diatonically across ALL parts (not
   // just the dragged staff), mirroring how Arrow-key nudges move the whole cross-track selection.
@@ -479,6 +496,8 @@ export function ScoreEditor() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      // The transcription popup edits its own throwaway score and owns the keyboard while open.
+      if (transcribeOpenRef.current) return
       // File shortcuts. Each preventDefault()s so the browser's own Save/Print doesn't run instead:
       // its print would capture the current layout rather than the paginated one.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -664,7 +683,12 @@ export function ScoreEditor() {
           break
         }
         case 'Escape':
-          if (isSelectModeRef.current) {
+          if (transcribePlacingRef.current && !isSelectModeRef.current) {
+            // Back to the popup with the approved notes.
+            setTranscribeRestore(transcribePlacingRef.current)
+            setTranscribePlacing(null)
+            setTranscribeOpen(true)
+          } else if (isSelectModeRef.current) {
             if (selectedNoteIdsRef.current.size > 0) setSelectedNoteIds(new Set())
             else enterSelectMode(false)
           } else {
@@ -854,6 +878,41 @@ export function ScoreEditor() {
   const handleFillComplete = () => setIsFillMode(false)
   const handleInsertComplete = () => setIsInsertMode(false)
 
+  // Placement yields to any other tool: picking one up suspends it, and Transcribe resumes it.
+  const anyToolMode = isTieMode || isFillMode || isDeleteMode || isBroomMode || isInsertMode || isSelectMode || isSharpshooterMode || tupletEntry || annotationEntry
+  const placingActive = transcribePlacing !== null && !anyToolMode
+
+  const openTranscribe = () => {
+    if (status === 'playing') pause()
+    if (transcribePlacing) { setTranscribeRestore(transcribePlacing); setTranscribePlacing(null) }
+    else if (!transcribeRestore) setTranscribeInstrument(defaultTranscribeInstrument(score, selectedNoteIds, aiCursorRef.current?.partId))
+    setTranscribeOpen(true)
+  }
+  const approveTranscription = (events: BeatEvent[]) => {
+    // Placement is a tool mode of its own: clear the others so clicks only pick a gap.
+    setIsTieMode(false); setIsFillMode(false); setIsDeleteMode(false); setIsBroomMode(false)
+    setIsInsertMode(false); setIsSelectMode(false); setIsSharpshooterMode(false)
+    setTupletEntry(false); setAnnotationEntry(false); setSelectedNoteIds(new Set())
+    setTranscribeOpen(false)
+    setTranscribePlacing(events)
+  }
+  const cancelTranscribePlacing = () => {
+    setTranscribeRestore(transcribePlacing)
+    setTranscribePlacing(null)
+    setTranscribeOpen(true)
+  }
+  const handleTranscribePlace = (partId: string, measureIndex: number, gapIndex: number) => {
+    const events = transcribePlacingRef.current
+    if (!events) return
+    const plan = planRippleInsert({ score: scoreRef.current, partId, measureIndex, gapIndex, events, seed: `tx${Date.now().toString(36)}` })
+    if (!plan.ok) { showToastRef.current(RIPPLE_REFUSAL_MESSAGES[plan.reason]); return }
+    dispatchBatch(plan.actions)   // one undo step
+    setTranscribePlacing(null)
+    setTranscribeRestore(null)
+    setTranscribeKey(k => k + 1)  // fresh popup next time
+    showToastRef.current(`Inserted ${events.length} note${events.length === 1 ? '' : 's'}`)
+  }
+
   // Accumulate pending red rests across strokes; a re-touched measure's entry is
   // replaced (its rests were re-IDed), other measures are kept.
   const handleRestsCommitted = (pending: PendingRest[]) => {
@@ -981,6 +1040,8 @@ export function ScoreEditor() {
     onTieComplete: handleTieComplete,
     onFillComplete: handleFillComplete,
     onInsertComplete: handleInsertComplete,
+    isTranscribePlaceMode: placingActive,
+    onTranscribePlace: handleTranscribePlace,
     onPlaceFailed: () => showToastRef.current('Doesn\'t fit in measure'),
     onPasteFailed: () => showToastRef.current('Not enough space'),
     onRestsCommitted: handleRestsCommitted,
@@ -988,9 +1049,19 @@ export function ScoreEditor() {
 
   return (
     <div className="relative min-h-screen text-white flex flex-col">
+      {/* Bottom-right dock: Transcribe (sing/upload → notes) beside Ask Aria. Transcribe steps aside
+          while the AI panel or an AI review is open, so it never collides with either. */}
+      <div data-print-hide className="fixed bottom-5 right-5 z-50 flex items-end gap-2">
+      {(placingActive || (!aiPanelOpen && !reviewActive)) && (
+        <TranscribeButton
+          placing={placingActive}
+          onOpen={openTranscribe}
+          onCancelPlacing={cancelTranscribePlacing}
+        />
+      )}
       {/* AI prompt box: native Score → Claude tool use → commands.* → staged diff → approve. */}
-      <div data-print-hide className="contents">
       <AiPromptBox
+        onOpenChange={setAiPanelOpen}
         onSubmit={(prompt, deep, mode) => {
           const selection: AiSelection = {
             partIds: [...new Set(score.parts.filter(p => p.measures.some(m => m.notes.some(n => selectedNoteIds.has(n.id)))).map(p => p.id))],
@@ -1395,6 +1466,18 @@ export function ScoreEditor() {
       />
       {printPages && <PrintDocument pages={printPages} />}
 
+      <TranscriptionDialog
+        key={transcribeKey}
+        open={transcribeOpen}
+        onOpenChange={open => { setTranscribeOpen(open); if (!open) setTranscribeRestore(null) }}
+        score={score}
+        defaultInstrument={transcribeInstrument}
+        transposedView={transposedView}
+        restoreEvents={transcribeRestore}
+        onClearRestore={() => setTranscribeRestore(null)}
+        onApprove={approveTranscription}
+      />
+
       <RemoveTrackDialog
         trackName={removeTarget?.name ?? null}
         open={removeTarget !== null}
@@ -1414,6 +1497,21 @@ export function ScoreEditor() {
 }
 
 type TrackBadge = { text: string; tone: 'gold' | 'red' | 'neutral' }
+
+const RIPPLE_REFUSAL_MESSAGES: Record<RippleRefusal, string> = {
+  'two-voices': "Can't insert into bars with two voices yet",
+  tuplet: "Can't insert before tuplets yet",
+  'no-part': 'That staff no longer exists',
+  'no-measure': 'That bar no longer exists',
+  empty: 'Nothing to insert',
+}
+
+/** Transcribe for the part the user is working in: the selection's part, else the cursor's, else the first. */
+function defaultTranscribeInstrument(score: Score, selected: Set<string>, cursorPartId?: string): string {
+  const withSelection = score.parts.find(p => p.measures.some(m => m.notes.some(n => selected.has(n.id))))
+  const part = withSelection ?? score.parts.find(p => p.id === cursorPartId) ?? score.parts[0]
+  return part?.instrument ?? 'piano'
+}
 
 const BADGE_TONES: Record<TrackBadge['tone'], string> = {
   gold: 'text-amber-300 bg-amber-400/15 ring-1 ring-amber-400/30',

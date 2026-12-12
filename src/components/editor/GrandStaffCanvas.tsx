@@ -34,6 +34,8 @@ import { useAnnotationPlacingDrag } from './useAnnotationPlacingDrag'
 import type { CatalogEntry } from '../../lib/annotations/catalog'
 import { landInMeasure, landingFor, isRealPointerMove, CURSOR_SLOT_INSET, type CursorLanding, type CursorRelay } from './cursorRelay'
 import { TieArcPreview, type TieSpanRelay } from './tieSpan'
+import { useStaffVScroll, clampStepsDown, farGuideZone } from './useStaffVScroll'
+import { StaffVScrollbar } from './StaffVScrollbar'
 
 const EMPTY_ANNOTATIONS: Annotation[] = []
 import type { ScoreAction } from '../../state/actions'
@@ -65,7 +67,10 @@ const TREBLE_BOTTOM_Y = TREBLE_TOP_Y + 4 * LINE_SPACING
 const BASS_TOP_Y      = GRAND_BASS_Y + STAVE_TOP_OFFSET
 const BASS_BOTTOM_Y   = BASS_TOP_Y + 4 * LINE_SPACING
 const CARD_PAD_X = 16  // px — the card's px-4 horizontal padding
-const CARD_PAD_Y = 32  // px — the card's py-8 vertical padding
+const CARD_PAD_Y = 32  // px — the staff viewport's py-8 vertical padding
+// In-staff vertical pan: the treble+bass pair pans as one unit (see useStaffVScroll). The reach is
+// measured from the treble top line up and the bass bottom line down; the inner gap is already open.
+const VSCROLL_GEOM = { topLineY: TREBLE_TOP_Y, bottomLineY: BASS_BOTTOM_Y, svgHeight: GRAND_STAFF_HEIGHT, padY: CARD_PAD_Y }
 
 // Broom highlight box offsets — tune these to align each rect with the actual glyph.
 const BROOM_KEY_SIG_DY  = 30   // key signature accidentals (vertical)
@@ -178,6 +183,9 @@ interface GrandStaffCanvasProps {
   onTieComplete?: () => void
   onFillComplete?: () => void
   onInsertComplete?: () => void
+  /** Transcription placement (see StaffCanvas): gap picking whose click hands the gap up. */
+  isTranscribePlaceMode?: boolean
+  onTranscribePlace?: (partId: string, measureIndex: number, gapIndex: number) => void
   onPlaceFailed?: () => void
   onPasteFailed?: () => void
   onRestsCommitted?: (pending: PendingRest[]) => void
@@ -202,7 +210,7 @@ export function GrandStaffCanvas({
   isFillMode,
   isDeleteMode,
   isBroomMode,
-  isInsertMode,
+  isInsertMode: insertModeProp,
   isSharpshooterMode = false,
   tupletEntry = false,
   tupletSpec = { played: 3, inSpaceOf: 2, baseDuration: 'eighth' },
@@ -239,11 +247,16 @@ export function GrandStaffCanvas({
   onTieComplete,
   onFillComplete,
   onInsertComplete,
+  isTranscribePlaceMode = false,
+  onTranscribePlace,
   onPlaceFailed,
   onPasteFailed,
 }: GrandStaffCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  // The vertically-clipped window the staff content pans inside (in-staff vertical scroll).
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const { offset: vOffset, ensureVisible, min: vMin, max: vMax, setOffset: setVOffset, viewHeight: vViewHeight } = useStaffVScroll(scrollRef, VSCROLL_GEOM)
   const [layout, setLayout] = useState<GrandStaffLayout | null>(null)
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null)
   const [tieDrag, setTieDrag] = useState<TieDrag | null>(null)
@@ -258,6 +271,8 @@ export function GrandStaffCanvas({
   // rather than the native click, which a browser swallows when a trackpad press drifts.
   const placeDownRef = useRef<{ x: number; y: number } | null>(null)
   const [markedIds, setMarkedIds] = useState<Set<string>>(new Set())
+  // Transcription placement reuses Insert mode's gap picking wholesale (hover, marker, cursor).
+  const isInsertMode = insertModeProp || isTranscribePlaceMode
   const [insertHover, setInsertHover] = useState<InsertSession | null>(null)
   const [insertSession, setInsertSession] = useState<InsertSession | null>(null)
   const [scrollLeft, setScrollLeft] = useState(0)
@@ -271,6 +286,13 @@ export function GrandStaffCanvas({
   // Grey "held note/rest" glyph that rides the cursor in placement mode.
   const [ghost, setGhost] = useState<GhostRender | null>(null)
   const [keyboardCursor, setKeyboardCursor] = useState<KeyboardCursor | null>(null)
+  // Arrow keys can walk the cursor past the visible window: pan the staff to keep it in view.
+  const keyboardStepsDown = keyboardCursor?.stepsDown
+  const keyboardStave = keyboardCursor?.stave
+  useEffect(() => {
+    if (keyboardStepsDown === undefined || !keyboardStave) return
+    ensureVisible(staffStepToY(keyboardStepsDown, keyboardStave === 'treble' ? GRAND_TREBLE_Y : GRAND_BASS_Y))
+  }, [keyboardStepsDown, keyboardStave, ensureVisible])
   const mouseInStaffRef = useRef(false)
   const layoutRef = useRef<GrandStaffLayout | null>(null)
   layoutRef.current = layout
@@ -1094,8 +1116,10 @@ export function GrandStaffCanvas({
     }
     const coords = getCoords(e)
     if (!coords) return
-    const panelHeight = containerRef.current?.clientHeight ?? e.currentTarget.clientHeight
-    if (coords.y <= PANEL_EDGE_DEADBAND_PX || coords.y >= panelHeight - PANEL_EDGE_DEADBAND_PX) {
+    // Deadband at the visible window's edges (the staff pans vertically inside it), so the
+    // cursor doesn't latch onto a far ledger line as the pointer leaves the card.
+    const vp = viewportRef.current?.getBoundingClientRect()
+    if (vp && (e.clientY <= vp.top + PANEL_EDGE_DEADBAND_PX || e.clientY >= vp.bottom - PANEL_EDGE_DEADBAND_PX)) {
       setHoverInfo(null)
       setKeyboardCursor(null)
       return
@@ -1103,7 +1127,7 @@ export function GrandStaffCanvas({
     setKeyboardCursor(null)
     const stave = whichStave(coords.y)
     const staveY = stave === 'treble' ? GRAND_TREBLE_Y : GRAND_BASS_Y
-    const stepsDown = Math.round((coords.y - (staveY + STAVE_TOP_OFFSET)) / (LINE_SPACING / 2))
+    const stepsDown = clampStepsDown(Math.round((coords.y - (staveY + STAVE_TOP_OFFSET)) / (LINE_SPACING / 2)))
     const snapY = staffStepToY(stepsDown, staveY)
     const notes = stave === 'treble' ? layout?.trebleNotes ?? [] : layout?.bassNotes ?? []
     if (isRest) {
@@ -1303,7 +1327,7 @@ export function GrandStaffCanvas({
     const idx = getMeasureIndexAtX(x)
     const clef = stave === 'treble' ? 'treble' : 'bass'
     const snapY = staffStepToY(
-      Math.round((y - (staveY + STAVE_TOP_OFFSET)) / (LINE_SPACING / 2)),
+      clampStepsDown(Math.round((y - (staveY + STAVE_TOP_OFFSET)) / (LINE_SPACING / 2))),
       staveY,
     )
 
@@ -1619,11 +1643,11 @@ export function GrandStaffCanvas({
       switch (e.key) {
         case 'ArrowUp':
           e.preventDefault()
-          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown - 1 }))
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: clampStepsDown(baseCursor.stepsDown - 1) }))
           break
         case 'ArrowDown':
           e.preventDefault()
-          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: baseCursor.stepsDown + 1 }))
+          setKeyboardCursor(stampBar({ ...baseCursor, stepsDown: clampStepsDown(baseCursor.stepsDown + 1) }))
           break
         case 'ArrowLeft': {
           e.preventDefault()
@@ -1724,7 +1748,9 @@ export function GrandStaffCanvas({
       if (insertSession) return  // already building — use ✓ / ✗
       const session = gapAtX(stave, idx, coords.x)
       const sPart = stave === 'treble' ? treblePart : bassPart
-      if (session && sPart.measures[session.measureIndex]) { setInsertSession(session); setInsertHover(null) }
+      if (!session || !sPart.measures[session.measureIndex]) return
+      if (isTranscribePlaceMode) onTranscribePlace?.(sPart.id, session.measureIndex + measureOffset, session.gapIndex)
+      else { setInsertSession(session); setInsertHover(null) }
       return
     }
 
@@ -1814,6 +1840,14 @@ export function GrandStaffCanvas({
   })()
 
 
+  // Far ledger guides fade in on the side (of the stave) the cursor — keyboard first, else mouse — has reached.
+  const cursorStave = keyboardCursor?.stave ?? hoverInfo?.stave
+  const farGuides = cursorStave && farGuideZone(
+    keyboardCursor?.stepsDown ??
+      (hoverInfo ? Math.round((hoverInfo.snapY - ((hoverInfo.stave === 'treble' ? GRAND_TREBLE_Y : GRAND_BASS_Y) + STAVE_TOP_OFFSET)) / (LINE_SPACING / 2)) : null),
+    cursorStave === 'treble' ? 0 : 1,
+  )
+
   return (
     <div className="relative">
     <div
@@ -1822,7 +1856,7 @@ export function GrandStaffCanvas({
       onScroll={() => { if (scrollRef.current) { scrollSync?.onScroll(scrollRef.current); setScrollLeft(scrollRef.current.scrollLeft) } }}
       className={
         `relative ${cardClassName ?? (pageMode ? 'bg-transparent' : 'bg-white')} rounded-lg px-4 ` +
-        `py-8 ${pageMode ? 'overflow-hidden' : 'overflow-x-auto'} block w-full select-none ` +
+        `${pageMode ? 'overflow-hidden' : 'overflow-x-auto'} block w-full select-none ` +
         (readOnly ? 'cursor-default' : isTieMode || isFillMode || isDeleteMode || isInsertMode ? 'cursor-pointer' : 'cursor-crosshair')
       }
       style={{ minHeight: GRAND_STAFF_HEIGHT + 64 }}
@@ -1833,8 +1867,12 @@ export function GrandStaffCanvas({
       onMouseEnter={readOnly ? undefined : () => { mouseInStaffRef.current = true }}
       onMouseLeave={readOnly ? undefined : leaveStaff}
     >
-      <div className="relative inline-block">
-        <div ref={containerRef} />
+      {/* Vertical window: clips the panned content top/bottom (x stays visible so the card's own
+          horizontal scroll still works). Its py-8 is the old card padding, so at rest nothing moves. */}
+      <div ref={viewportRef} className="py-8 overflow-y-clip">
+      <div className="relative inline-block" data-far-guides={farGuides || undefined} style={vOffset ? { top: -vOffset } : undefined}>
+        {/* The SVG may draw past its own box (far ledger notes) into the viewport's padding. */}
+        <div ref={containerRef} data-staff-origin className="[&>svg]:overflow-visible" />
 
         {layout && [
           { part: treblePart, anns: trebleAnnotations, staveY: GRAND_TREBLE_Y },
@@ -2230,9 +2268,15 @@ export function GrandStaffCanvas({
               }}
             >
               ⌄
+              {isTranscribePlaceMode && (
+                <span className="absolute left-5 top-0.5 whitespace-nowrap rounded bg-violet-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                  Insert here
+                </span>
+              )}
             </div>
           )
         })()}
+      </div>
       </div>
 
       {/* Empty-track invitation — fades in and gently bobs in the white space to the
@@ -2287,6 +2331,10 @@ export function GrandStaffCanvas({
       )}
     </div>
 
+      {!pageMode && (
+        <StaffVScrollbar offset={vOffset} min={vMin} max={vMax} viewHeight={vViewHeight} setOffset={setVOffset} />
+      )}
+
       {/* Scratch staff for the locked insertion point. Lives outside the
           horizontally-scrolling card so it can flow up into the page instead of
           being clipped by the card's top edge; it tracks horizontal scroll via scrollLeft. */}
@@ -2298,7 +2346,7 @@ export function GrandStaffCanvas({
         return (
           <InsertStaff
             left={CARD_PAD_X - 4 + insertSession.anchorX - scrollLeft}
-            top={CARD_PAD_Y + topY - 96 - 16}
+            top={CARD_PAD_Y + topY - 96 - 16 - vOffset}
             capacity={measureRemainingBeats(measure, effectiveTimeSigAt(part.measures, insertSession.measureIndex, timeSig))}
             timeSig={timeSig}
             keySig={keySig}

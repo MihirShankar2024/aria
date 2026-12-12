@@ -13,6 +13,8 @@ export interface AiPromptBoxProps {
   onAnswer?: (answer: string) => void
   onCancel?: () => void
   onClearChat?: () => void
+  /** Reports panel open/closed so docked neighbours (Transcribe) can get out of the way. */
+  onOpenChange?: (open: boolean) => void
   className?: string
 }
 
@@ -36,13 +38,14 @@ function RevealText({ text, animate }: { text: string; animate: boolean }) {
 }
 
 /**
- * Floating chat panel for Aria (bottom-right). Shows the full transcript and inline question boxes
+ * Floating chat panel for Aria (bottom-right dock, placed by ScoreEditor). Shows the full transcript and inline question boxes
  * from the askUser tool; staged diffs are approved/discarded in the ReviewBar beside this panel.
  * Opaque violet background so it stays readable over white staff backgrounds. Collapses to the
  * "Ask Aria" pill.
  */
-export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer, onCancel, onClearChat, className }: AiPromptBoxProps) {
+export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer, onCancel, onClearChat, onOpenChange, className }: AiPromptBoxProps) {
   const [open, setOpen] = useState(false)
+  useEffect(() => { onOpenChange?.(open) }, [open, onOpenChange])
   const [value, setValue] = useState('')
   // Deep mode: force Opus + reasoning for composition/analysis. Off by default (auto-routes).
   const [deep, setDeep] = useState(false)
@@ -77,7 +80,8 @@ export function AiPromptBox({ turns, onSubmit, pending = false, error, onAnswer,
   const surface = 'border border-violet-400/15 bg-[#160a26]/95 backdrop-blur-xl shadow-2xl shadow-black/50'
 
   return (
-    <div className={cn('fixed bottom-5 right-5 z-50 flex flex-col items-end', className)}>
+    // Positioned by its container (ScoreEditor's bottom-right dock).
+    <div className={cn('flex flex-col items-end', className)}>
       <AnimatePresence mode="popLayout">
         {open ? (
           <motion.div

@@ -3,6 +3,8 @@ import * as Tone from 'tone'
 import type { PitchEvent } from '../types/audio'
 import type { TimeSig } from '../types/score'
 import { startClick, type ClickHandle } from '../lib/audio/metronome'
+import { clickSchedule, type ClickSchedule } from '../lib/transcription/clicks'
+import type { SourceProfile, SourceSetting } from '../lib/transcription/profiles'
 
 export const MAX_SECONDS = 60
 const MODEL_RATE = 22050
@@ -15,6 +17,8 @@ export interface CaptureResult {
   audio: AudioBuffer
   /** Recording-time (s) of beat 1 when a click was used; null → derive from the first onset. */
   beatZeroSec: number | null
+  /** The source profile the notes were decoded with ('auto' resolved). */
+  source: SourceProfile
 }
 
 // Records PCM on the AUDIO thread so each block has an exact context timestamp: the first sample's
@@ -36,6 +40,17 @@ class CaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('aria-capture', CaptureProcessor)
 `
 let workletLoaded: Promise<void> | null = null
+
+type LatencyReport = { outputLatency?: number; baseLatency?: number }
+
+// Tone's context is a standardized-audio-context wrapper that does not forward outputLatency;
+// the browser's own context sits behind it.
+function roundTripLatency(raw: unknown, inputLatency: number): number {
+  const ctx = raw as LatencyReport & { _nativeAudioContext?: LatencyReport }
+  const native = ctx._nativeAudioContext ?? ctx
+  const finite = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
+  return finite(native.baseLatency ?? ctx.baseLatency) + finite(native.outputLatency ?? ctx.outputLatency) + finite(inputLatency)
+}
 
 async function toModelRate(buffer: AudioBuffer): Promise<Float32Array> {
   const length = Math.ceil(buffer.duration * MODEL_RATE)
@@ -66,23 +81,29 @@ export function useTranscriptionCapture() {
 
   const fail = useCallback((msg: string) => { setError(msg); setStatus('error') }, [])
 
-  const detect = useCallback((audio: AudioBuffer, beatZeroSec: number | null) => {
+  const detect = useCallback((audio: AudioBuffer, beatZeroSec: number | null, source: SourceSetting, clicks?: ClickSchedule) => {
     setStatus('processing')
     setProgress(0)
     void toModelRate(audio).then(pcm => {
       workerRef.current ??= new Worker(new URL('../workers/basicPitch.worker.ts', import.meta.url), { type: 'module' })
       const w = workerRef.current
-      w.onmessage = (e: MessageEvent<{ type: string; progress?: number; events?: PitchEvent[]; message?: string }>) => {
+      // also receives the results of `redecode` for this take
+      w.onmessage = (e: MessageEvent<{ type: string; progress?: number; events?: PitchEvent[]; source?: SourceProfile; message?: string }>) => {
         if (e.data.type === 'progress') setProgress(e.data.progress ?? 0)
-        else if (e.data.type === 'result') { setResult({ events: e.data.events ?? [], audio, beatZeroSec }); setStatus('done') }
+        else if (e.data.type === 'result') { setResult({ events: e.data.events ?? [], audio, beatZeroSec, source: e.data.source ?? 'voice' }); setStatus('done') }
         else fail(e.data.message ?? 'Transcription failed')
       }
       w.onerror = () => fail('Transcription failed to load')
-      w.postMessage(pcm, [pcm.buffer])
+      w.postMessage({ pcm, clicks, source }, [pcm.buffer])
     }, () => fail('Could not prepare the audio'))
   }, [fail])
 
-  const record = useCallback(async (opts: { tempo: number; timeSig: TimeSig; click: boolean }) => {
+  /** Decode the current take again with another source profile (the model does not re-run). */
+  const redecode = useCallback((source: SourceSetting) => {
+    workerRef.current?.postMessage({ redecode: source })
+  }, [])
+
+  const record = useCallback(async (opts: { tempo: number; timeSig: TimeSig; click: boolean; source: SourceSetting }) => {
     setError(null); setResult(null); setElapsed(0); setLevel(0)
     let stream: MediaStream
     try {
@@ -94,6 +115,7 @@ export function useTranscriptionCapture() {
       fail('Microphone access was denied'); return
     }
 
+    const inputLatency = (stream.getAudioTracks()[0]?.getSettings() as { latency?: number } | undefined)?.latency ?? 0
     await Tone.start()
     const ctx = Tone.getContext()
     workletLoaded ??= ctx.addAudioWorkletModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })))
@@ -123,11 +145,14 @@ export function useTranscriptionCapture() {
       const data = audio.getChannelData(0)
       let o = 0
       for (const c of chunks) { data.set(c, o); o += c.length }
-      // What the singer hears is late by the output latency; align beat zero to the ear.
-      const raw = ctx.rawContext as unknown as { outputLatency?: number; baseLatency?: number }
-      const latency = (raw.outputLatency ?? 0) + (raw.baseLatency ?? 0)
-      const beatZeroSec = opts.click && click ? click.beatZeroCtxTime + latency - firstSampleTime : null
-      detect(audio, beatZeroSec)
+      // The click reaches the ear late by the output latency, and the voice reaches the recorder late
+      // by the input latency. Whatever these reports miss, quantize() estimates from the take itself.
+      const beatZeroSec = opts.click && click ? click.beatZeroCtxTime + roundTripLatency(ctx.rawContext, inputLatency) - firstSampleTime : null
+      // the mic hears the click too; the decoder masks it out where it knows it sounded
+      const clicks = beatZeroSec !== null && click
+        ? clickSchedule({ beatZeroSec, beatSec: click.beatSec, clicksPerBar: click.clicksPerBar, durationSec: audio.duration })
+        : undefined
+      detect(audio, beatZeroSec, opts.source, clicks)
     }
     stopRef.current = finish
 
@@ -156,13 +181,13 @@ export function useTranscriptionCapture() {
 
   const stop = useCallback(() => stopRef.current?.(), [])
 
-  const loadFile = useCallback(async (file: File) => {
+  const loadFile = useCallback(async (file: File, source: SourceSetting) => {
     setError(null); setResult(null)
     try {
       await Tone.start()
       const audio = await Tone.getContext().decodeAudioData(await file.arrayBuffer())
       if (audio.duration > MAX_SECONDS + 0.5) { fail(`That file is ${Math.round(audio.duration)} s — trim it to ${MAX_SECONDS} s or less`); return }
-      detect(audio, null)
+      detect(audio, null, source)
     } catch {
       fail('That file could not be read as audio')
     }
@@ -175,5 +200,5 @@ export function useTranscriptionCapture() {
 
   useEffect(() => () => { stopRef.current?.(); workerRef.current?.terminate() }, [])
 
-  return { status, error, level, elapsed, countInBeat, progress, result, record, stop, loadFile, reset }
+  return { status, error, level, elapsed, countInBeat, progress, result, record, stop, loadFile, redecode, reset }
 }

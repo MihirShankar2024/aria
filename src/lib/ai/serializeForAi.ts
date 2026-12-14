@@ -1,6 +1,7 @@
 import type { Score, Part, Measure, NoteEvent, Annotation } from '../../types/score'
 import { getInstrument } from '../instruments'
 import { transposeMeasuresForDisplay, transposeKeySigForDisplay } from '../transposition/transpose'
+import { effectiveKeySig } from '../accidentals'
 
 /** Semitone transposition of a part's instrument (0 for non-transposing); included so the model
  *  knows when to use pitchSpace:'written'. */
@@ -22,9 +23,9 @@ export function partDisplaySpace(instrument: string, transposedView: boolean): '
 
 /** A part's measures in its displayed pitch space (written for a transposing part in transposed
  *  view, else the raw concert measures). Ids are preserved. */
-function displayMeasures(part: Part, transposedView: boolean): Measure[] {
+function displayMeasures(score: Score, part: Part, transposedView: boolean): Measure[] {
   return partDisplaySpace(part.instrument, transposedView) === 'written'
-    ? transposeMeasuresForDisplay(part.measures, part.instrument)
+    ? transposeMeasuresForDisplay(part.measures, part.instrument, score.globalKeySig)
     : part.measures
 }
 
@@ -124,7 +125,7 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
         id: part.id, name: part.name, instrument: part.instrument, clef: part.clef, grandStaffPartnerId: part.grandStaffPartnerId,
         ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
         ...displayKeyFields(score, part, transposedView),
-        measures: displayMeasures(part, transposedView).map(projectMeasure),
+        measures: displayMeasures(score, part, transposedView).map(projectMeasure),
         ties: (part.ties ?? []).map(t => ({ id: t.id, from: t.from, to: t.to })),
         annotations: (part.annotations ?? []).map(projectAnnotation),
       })),
@@ -145,7 +146,7 @@ export function scoreForAi(score: Score, selection: AiSelection, opts?: ScoreVie
     note: `Large score: you see a structural index + full detail for bars ${lo}–${hi}. Call getMeasures(fromMeasure,toMeasure) to read other bars before editing them.`,
     focusWindow: { fromMeasure: lo, toMeasure: hi },
     parts: score.parts.map(part => {
-      const dm = displayMeasures(part, transposedView)
+      const dm = displayMeasures(score, part, transposedView)
       return {
         id: part.id, name: part.name, instrument: part.instrument, clef: part.clef, grandStaffPartnerId: part.grandStaffPartnerId,
         ...(transpositionOf(part.instrument) ? { transposition: transpositionOf(part.instrument) } : {}),
@@ -197,11 +198,12 @@ export function describeNewParts(before: Score, after: Score, transposedView = f
  */
 export function projectMeasureById(score: Score, partId: string, measureId: string, transposedView = false) {
   const part = score.parts.find(p => p.id === partId)
-  const measure = part?.measures.find(m => m.id === measureId)
-  if (!part || !measure) return null
+  const mIdx = part?.measures.findIndex(m => m.id === measureId) ?? -1
+  if (!part || mIdx < 0) return null
+  const measure = part.measures[mIdx]
   // Echo the bar in the SAME space the snapshot uses, so a written part's echo matches its focus window.
   const dm = partDisplaySpace(part.instrument, transposedView) === 'written'
-    ? transposeMeasuresForDisplay([measure], part.instrument)[0]
+    ? transposeMeasuresForDisplay([measure], part.instrument, effectiveKeySig(part.measures, mIdx, score.globalKeySig))[0]
     : measure
   return projectMeasure(dm)
 }
@@ -211,7 +213,7 @@ export function projectMeasureById(score: Score, partId: string, measureId: stri
 export function projectMeasures(score: Score, fromMeasure: number, toMeasure: number, partId?: string, transposedView = false) {
   return {
     parts: score.parts.filter(p => !partId || p.id === partId).map(part => {
-      const dm = displayMeasures(part, transposedView)
+      const dm = displayMeasures(score, part, transposedView)
       return {
         id: part.id, name: part.name,
         ...displayKeyFields(score, part, transposedView),

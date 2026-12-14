@@ -19,7 +19,7 @@ import type {
   Accidental, KeySig, TimeSig, Clef, Annotation, ArticulationType, Tie,
 } from '../../types/score'
 import { eventBeatsR } from '../beats'
-import { resolvePartAccidentals } from '../accidentals'
+import { effectiveKeySig, resolvePartAccidentals } from '../accidentals'
 import { samePitch } from '../ties'
 import { concertPitchToWritten, transposeKeySigForDisplay } from '../transposition/transpose'
 import { INSTRUMENT_DB } from '../instruments'
@@ -237,10 +237,10 @@ function articulationsXML(event: NoteEvent): string {
  * no glyph but is still sharp. We rebuild a concert pitch carrying that alteration, transpose it for
  * the instrument, and read the written step/octave/alter off the result.
  */
-function pitchXML(pitch: Pitch, instrument: string, resolvedAlter: number | undefined): string {
+function pitchXML(pitch: Pitch, instrument: string, concertFifths: number, resolvedAlter: number | undefined): string {
   const alter = resolvedAlter ?? (pitch.accidental ? ALTER_OF[pitch.accidental] : 0)
   const sounding: Pitch = { ...pitch, accidental: ACCIDENTAL_FOR_ALTER[alter] ?? null }
-  const written = concertPitchToWritten(sounding, instrument)
+  const written = concertPitchToWritten(sounding, instrument, concertFifths)
   const writtenAlter = written.accidental ? ALTER_OF[written.accidental] : 0
   return `<pitch><step>${written.step}</step>`
     + (writtenAlter !== 0 ? `<alter>${writtenAlter}</alter>` : '')
@@ -248,9 +248,9 @@ function pitchXML(pitch: Pitch, instrument: string, resolvedAlter: number | unde
 }
 
 /** The notated accidental GLYPH, in written spelling — emitted only where the user entered one. */
-function accidentalXML(pitch: Pitch, instrument: string): string {
+function accidentalXML(pitch: Pitch, instrument: string, concertFifths: number): string {
   if (!pitch.accidental) return ''
-  const written = concertPitchToWritten(pitch, instrument)
+  const written = concertPitchToWritten(pitch, instrument, concertFifths)
   if (!written.accidental) return ''
   return `<accidental>${written.accidental.replace('_', '-')}</accidental>`
 }
@@ -260,6 +260,8 @@ function accidentalXML(pitch: Pitch, instrument: string): string {
 interface NoteContext {
   divisions: number
   instrument: string
+  /** Concert key in effect for this measure; picks the written spelling's enharmonic interval. */
+  concertFifths: number
   tuplets?: Tuplet[]
   resolved: Map<string, number>
   roles: SpanRoles
@@ -312,9 +314,9 @@ function noteToXML(event: NoteEvent, ctx: NoteContext): string {
       + (isPrimary ? tupletNotation + articulations : '')
 
     return `<note>${isPrimary ? '' : '<chord/>'}`
-      + pitchXML(pitch, ctx.instrument, ctx.resolved.get(pitch.id))
+      + pitchXML(pitch, ctx.instrument, ctx.concertFifths, ctx.resolved.get(pitch.id))
       + `<duration>${dur}</duration>${tieStop}${tieStart}${voiceTag}${typeTag}${dotTags}`
-      + accidentalXML(pitch, ctx.instrument)
+      + accidentalXML(pitch, ctx.instrument, ctx.concertFifths)
       + timeMod + staffTag
       + (notations ? `<notations>${notations}</notations>` : '')
       + `</note>`
@@ -446,6 +448,7 @@ interface MeasureContext {
   divisions: number
   index: number                       // 0-based measure index
   keySig?: KeySig                     // emit only when it changes
+  concertKeySig: KeySig               // concert key in effect for this measure
   timeSig?: TimeSig
   clefs: boolean                      // emit clefs (first measure of the part)
   transpose: string                   // <transpose> block, or ''
@@ -525,6 +528,7 @@ function measureToXML(ctx: MeasureContext): string {
       let xml = noteToXML(event, {
         divisions,
         instrument: stream.part.instrument,
+        concertFifths: ctx.concertKeySig.fifths,
         tuplets: partMeasure.tuplets,
         resolved: ctx.resolved.get(stream.part.id) ?? new Map(),
         roles: ctx.roles.get(stream.part.id)!,
@@ -561,7 +565,7 @@ function transposeXML(instrumentKey: string): string {
   const semitones = INSTRUMENT_DB[instrumentKey]?.transposition ?? 0
   if (semitones === 0) return ''
   const middleC: Pitch = { id: 'probe', step: 'C', octave: 4, accidental: null }
-  const written = concertPitchToWritten(middleC, instrumentKey)
+  const written = concertPitchToWritten(middleC, instrumentKey, 0)
   const diatonic = (STEP_INDEX[written.step] + 7 * written.octave) - (STEP_INDEX.C + 7 * 4)
   return `<transpose><diatonic>${-diatonic}</diatonic><chromatic>${-semitones}</chromatic></transpose>`
 }
@@ -592,6 +596,7 @@ function partToXML(group: Part[], score: Score, partId: string): string {
       index: i,
       // Signatures are written only where they change; measure 1 always states them.
       keySig: i === 0 ? score.globalKeySig : measure.keySig,
+      concertKeySig: effectiveKeySig(lead.measures, i, score.globalKeySig),
       timeSig: i === 0 ? score.globalTimeSig : measure.timeSig,
       clefs: i === 0,
       transpose,

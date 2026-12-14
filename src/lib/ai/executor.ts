@@ -5,6 +5,7 @@ import * as cmd from '../editing/commands'
 import { findCatalogEntry, ANNOTATION_CATALOG } from '../annotations/catalog'
 import { getInstrument } from '../instruments'
 import { writtenPitchToConcert } from '../transposition/transpose'
+import { effectiveKeySig } from '../accidentals'
 import { buildAnnotation } from '../../components/editor/annotationSpawn'
 import { EDIT_TOOLS, INSTRUMENT_KEYS } from './tools'
 import { projectMeasures, partDisplaySpace } from './serializeForAi'
@@ -108,7 +109,10 @@ export function executeToolCall(score: Score, name: string, input: In, transpose
       const p = { id: crypto.randomUUID(), ...(raw as object) } as never
       const space = (input.pitchSpace as 'concert' | 'written' | undefined) ?? displaySpace
       const written = space === 'written' && getInstrument(part.instrument).transposition !== 0
-      return (written ? writtenPitchToConcert(p, part.instrument) : p) as never
+      if (!written) return p
+      const mIdx = part.measures.findIndex(m => m.id === input.measureId)
+      const concertKey = effectiveKeySig(part.measures, mIdx, score.globalKeySig)
+      return writtenPitchToConcert(p, part.instrument, concertKey.fifths) as never
     }
     switch (name) {
       case 'placeNote':

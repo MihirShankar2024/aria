@@ -23,7 +23,8 @@ import { ExportDialog } from './ExportDialog'
 import { TranscribeButton } from '../transcription/TranscribeButton'
 import { TranscriptionDialog } from '../transcription/TranscriptionDialog'
 import { planRippleInsert, type RippleRefusal } from '../../lib/transcription/ripple'
-import type { BeatEvent } from '../../lib/transcription/types'
+import { prepareSungKeyInsert } from '../../lib/transcription/respell'
+import type { BeatEvent, EventSlur } from '../../lib/transcription/types'
 import { loadPrintFonts, printWhenReady, setPrintPageSize } from '../../lib/export/print'
 import { engraveScore, type PrintPage } from '../../lib/export/engrave'
 import { PrintDocument } from './PrintDocument'
@@ -38,11 +39,11 @@ import { deriveBeatAnchors, surfaceFromLayout } from '../../lib/annotations/beat
 import { normalizeMeasureRests } from '../../lib/rests'
 import { effectiveTimeSigAt } from '../../lib/beats'
 import { effectiveKeySig } from '../../lib/accidentals'
-import { transposeChromatic, diatonicStep } from '../../lib/transposition/transpose'
-import { selKey, selectionByEvent, moveSelectedPitches, deleteSelectedPitches, parseSelKey, sameSelection, type SelectionDrag } from './noteSelection'
-import { setClipboard } from './clipboard'
+import { parseSelKey } from './noteSelection'
+import { useNoteSelection } from './useNoteSelection'
+import { SelectionRubberBand } from './SelectionRubberBand'
 import type { PendingRest } from './useDeleteTrail'
-import type { Part, Duration, Accidental, ArticulationType, NoteEvent, Tie, Annotation, VoiceNumber, Score, Measure, KeySig, TimeSig } from '../../types/score'
+import type { Part, Duration, Accidental, ArticulationType, Tie, Annotation, VoiceNumber, Score, Measure, KeySig, TimeSig } from '../../types/score'
 import { scoreReducer } from '../../state/scoreReducer'
 import type { CursorHandoff, CursorRelay } from './cursorRelay'
 import type { TieSpan, TieSpanRelay } from './tieSpan'
@@ -201,43 +202,10 @@ export function ScoreEditor() {
   const [printPaper, setPrintPaper] = useState<'letter' | 'a4'>('letter')
   // The engraved pages while the print dialog is open; null otherwise.
   const [printPages, setPrintPages] = useState<PrintPage[] | null>(null)
-  const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(new Set())
-  // Cross-track rubber band. Owned here (in client coords) and tracked at the window level so a
-  // single drag can span multiple track canvases and survive the pointer crossing between them.
-  // Each canvas reports the hits inside the box keyed by a source id; we union them live.
-  const [selectionDrag, setSelectionDrag] = useState<SelectionDrag | null>(null)
-  const selectionDragRef = useRef<SelectionDrag | null>(null)
-  selectionDragRef.current = selectionDrag
-  const selContribRef = useRef<Map<string, Set<string>>>(new Map())
-  const handleSelectDragStart = useCallback((clientX: number, clientY: number) => {
-    selContribRef.current = new Map()
-    setSelectionDrag({ sx: clientX, sy: clientY, cx: clientX, cy: clientY })
-  }, [])
-  const handleSelectContribute = useCallback((sourceId: string, keys: Set<string>) => {
-    selContribRef.current.set(sourceId, keys)
-    const union = new Set<string>()
-    for (const set of selContribRef.current.values()) for (const k of set) union.add(k)
-    // Bail out when nothing actually changed. A canvas re-contributes whenever its `layout`
-    // object changes identity, so an unconditional setState here closes a feedback loop
-    // (contribute → re-render → new layout → contribute → ...) that React kills with
-    // "Maximum update depth exceeded".
-    setSelectedNoteIds(prev => (sameSelection(prev, union) ? prev : union))
-  }, [])
-  const isDragging = selectionDrag !== null
-  useEffect(() => {
-    if (!isDragging) return
-    const onMove = (e: MouseEvent) => setSelectionDrag(d => (d ? { ...d, cx: e.clientX, cy: e.clientY } : d))
-    const onUp = (e: MouseEvent) => {
-      const d = selectionDragRef.current
-      setSelectionDrag(null)
-      // A tiny box = a click on empty staff: clear the selection across all tracks. Otherwise
-      // the union built by handleSelectContribute during the drag is the final selection.
-      if (d && Math.abs(e.clientX - d.sx) < 3 && Math.abs(e.clientY - d.sy) < 3) setSelectedNoteIds(new Set())
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp) }
-  }, [isDragging])
+  // Per-notehead selection + the cross-track rubber band and drag-move (shared with the
+  // transcription review's Select tool).
+  const selection = useNoteSelection(score, dispatch)
+  const { selectedNoteIds, setSelectedNoteIds } = selection
   // Per-part playback volume (gain 0–1, default 1 = unity). A mixer setting, kept out of
   // score state so dragging a slider doesn't churn the undo history.
   const [volumes, setVolumes] = useState<Record<string, number>>({})
@@ -261,8 +229,14 @@ export function ScoreEditor() {
   // approved notes (`transcribeRestore`).
   const [transcribeOpen, setTranscribeOpen] = useState(false)
   const [transcribeKey, setTranscribeKey] = useState(0)
-  const [transcribePlacing, setTranscribePlacing] = useState<BeatEvent[] | null>(null)
+  const [transcribePlacing, setTranscribePlacing] = useState<{ events: BeatEvent[]; slurs: EventSlur[]; keySig?: KeySig } | null>(null)
   const [transcribeRestore, setTranscribeRestore] = useState<BeatEvent[] | null>(null)
+  const [transcribeRestoreKey, setTranscribeRestoreKey] = useState<KeySig | null>(null)
+  const parkTranscription = (pending: { events: BeatEvent[]; keySig?: KeySig }) => {
+    setTranscribeRestore(pending.events)
+    setTranscribeRestoreKey(pending.keySig ?? null)
+    setTranscribePlacing(null)
+  }
   const [aiPanelOpen, setAiPanelOpen] = useState(false)
   const [transcribeInstrument, setTranscribeInstrument] = useState('piano')
 
@@ -380,7 +354,7 @@ export function ScoreEditor() {
     setReviewPlaybackTarget('ai')
     setSelectedNoteIds(new Set())
     reset()
-  }, [reviewActive, reset])
+  }, [reviewActive, reset, setSelectedNoteIds])
 
   const volumesRef = useRef(volumes)
   volumesRef.current = volumes
@@ -438,35 +412,8 @@ export function ScoreEditor() {
   const transcribePlacingRef = useRef(transcribePlacing)
   transcribePlacingRef.current = transcribePlacing
 
-  // Drag-move of a selection: shift every selected notehead diatonically across ALL parts (not
-  // just the dragged staff), mirroring how Arrow-key nudges move the whole cross-track selection.
-  // `deltaSteps` is the snapped staff-position delta (down = positive); dragging down lowers pitch.
-  const moveSelectionDiatonic = useCallback((deltaSteps: number, keys: string[]) => {
-    if (deltaSteps === 0 || keys.length === 0) return
-    const sc = scoreRef.current
-    const byEvent = selectionByEvent(new Set(keys))
-    const edits: { partId: string; measureId: string; notes: NoteEvent[] }[] = []
-    const newKeys: string[] = []
-    for (const part of sc.parts) {
-      for (const measure of part.measures) {
-        if (!measure.notes.some(n => byEvent.has(n.id))) continue
-        const res = moveSelectedPitches(measure.notes, byEvent, p => diatonicStep(p, -deltaSteps))
-        edits.push({ partId: part.id, measureId: measure.id, notes: res.notes })
-        newKeys.push(...res.newKeys)
-      }
-    }
-    if (edits.length) {
-      dispatch({ type: 'APPLY_MEASURE_NOTES', edits })
-      setSelectedNoteIds(new Set(newKeys))
-    }
-  }, [dispatch])
-
-  // Live drag-move preview, broadcast from whichever canvas grabbed a notehead so EVERY track
-  // with selected heads shows them shifting (optimistic UI), matching the cross-track commit.
-  const [moveDragPreview, setMoveDragPreview] = useState<{ keys: Set<string>; steps: number } | null>(null)
-  const handleMoveDragActive = useCallback((keys: Set<string> | null, steps: number) => {
-    setMoveDragPreview(keys && keys.size > 0 ? { keys, steps } : null)
-  }, [])
+  const selectionOpsRef = useRef(selection)
+  selectionOpsRef.current = selection
 
   // Remove the red in-place rests and let following notes shift left.
   const collapsePending = () => {
@@ -531,29 +478,10 @@ export function ScoreEditor() {
       // Copy selected noteheads to the shared clipboard. Paste (Cmd+V) is handled by the
       // staff canvas the cursor is in, since that's where the insertion point lives.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
-        const sel = selectedNoteIdsRef.current
-        if (sel.size === 0) return
+        if (selectedNoteIdsRef.current.size === 0) return
         e.preventDefault()
-        const byEvent = selectionByEvent(sel)
-        const events: NoteEvent[] = []
-        for (const part of scoreRef.current.parts) {
-          for (const measure of part.measures) {
-            for (const ev of measure.notes) {
-              const s = byEvent.get(ev.id)
-              if (!s) continue
-              // Whole rest, or a fully-selected note → copy as-is; a partially-selected
-              // chord → copy only the selected pitches.
-              if (ev.type === 'rest' || s === 'all') { events.push(ev); continue }
-              const pitches = ev.pitches.filter((_, i) => s.has(i))
-              if (pitches.length) events.push({ ...ev, pitches })
-            }
-          }
-        }
-        if (events.length) {
-          setClipboard(events)
-          const n = events.length
-          showToastRef.current(`Copied ${n} ${n === 1 ? 'note' : 'notes'}`)
-        }
+        const n = selectionOpsRef.current.copySelected()
+        if (n) showToastRef.current(`Copied ${n} ${n === 1 ? 'note' : 'notes'}`)
         // Drop back to note-entry mode so the cursor (and its ghost-note preview) is live
         // and Cmd+V has somewhere to paste — otherwise paste looks broken in select mode.
         setIsSelectMode(false)
@@ -562,38 +490,10 @@ export function ScoreEditor() {
       }
       // Cut: copy selected notes to clipboard, delete them, then exit select mode.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'x') {
-        const sel = selectedNoteIdsRef.current
-        if (sel.size === 0) return
+        if (selectedNoteIdsRef.current.size === 0) return
         e.preventDefault()
-        const byEvent = selectionByEvent(sel)
-        const events: NoteEvent[] = []
-        for (const part of scoreRef.current.parts) {
-          for (const measure of part.measures) {
-            for (const ev of measure.notes) {
-              const s = byEvent.get(ev.id)
-              if (!s) continue
-              if (ev.type === 'rest' || s === 'all') { events.push(ev); continue }
-              const pitches = ev.pitches.filter((_, i) => s.has(i))
-              if (pitches.length) events.push({ ...ev, pitches })
-            }
-          }
-        }
-        if (events.length) {
-          setClipboard(events)
-          const n = events.length
-          showToastRef.current(`Cut and copied ${n} ${n === 1 ? 'note' : 'notes'}`)
-          // Delete the selected notes from the score.
-          const edits: { partId: string; measureId: string; notes: NoteEvent[] }[] = []
-          for (const part of scoreRef.current.parts) {
-            for (let mIdx = 0; mIdx < part.measures.length; mIdx++) {
-              const measure = part.measures[mIdx]
-              if (!measure.notes.some(n => byEvent.has(n.id))) continue
-              const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, scoreRef.current.globalTimeSig), measure.id)
-              edits.push({ partId: part.id, measureId: measure.id, notes })
-            }
-          }
-          if (edits.length) dispatch({ type: 'APPLY_MEASURE_NOTES', edits })
-        }
+        const n = selectionOpsRef.current.cutSelected()
+        if (n) showToastRef.current(`Cut and copied ${n} ${n === 1 ? 'note' : 'notes'}`)
         setIsSelectMode(false)
         setSelectedNoteIds(new Set())
         return
@@ -601,17 +501,8 @@ export function ScoreEditor() {
       // Select all: turn on select mode and select every notehead (and rest) in the score.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        const keys = new Set<string>()
-        for (const part of scoreRef.current.parts) {
-          for (const measure of part.measures) {
-            for (const ev of measure.notes) {
-              if (ev.type === 'rest') { keys.add(selKey(ev.id)); continue }
-              ev.pitches.forEach((_, i) => keys.add(selKey(ev.id, i)))
-            }
-          }
-        }
         setIsSelectMode(true)
-        setSelectedNoteIds(keys)
+        selectionOpsRef.current.selectAll()
         return
       }
       if (e.metaKey || e.ctrlKey) return
@@ -663,30 +554,13 @@ export function ScoreEditor() {
           // staff's keyboard cursor.
           if (!isSelectModeRef.current || selectedNoteIdsRef.current.size === 0) break
           e.preventDefault()
-          const semis = (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 12 : 1)
-          const sc = scoreRef.current
-          const byEvent = selectionByEvent(selectedNoteIdsRef.current)
-          const edits: { partId: string; measureId: string; notes: NoteEvent[] }[] = []
-          const newKeys: string[] = []
-          for (const part of sc.parts) {
-            for (const measure of part.measures) {
-              if (!measure.notes.some(n => byEvent.has(n.id))) continue
-              const res = moveSelectedPitches(measure.notes, byEvent, p => transposeChromatic(p, semis))
-              edits.push({ partId: part.id, measureId: measure.id, notes: res.notes })
-              newKeys.push(...res.newKeys)
-            }
-          }
-          if (edits.length) {
-            dispatch({ type: 'APPLY_MEASURE_NOTES', edits })
-            setSelectedNoteIds(new Set(newKeys))  // re-key after sort so heads stay selected
-          }
+          selectionOpsRef.current.transposeSelected((e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 12 : 1))
           break
         }
         case 'Escape':
           if (transcribePlacingRef.current && !isSelectModeRef.current) {
             // Back to the popup with the approved notes.
-            setTranscribeRestore(transcribePlacingRef.current)
-            setTranscribePlacing(null)
+            parkTranscription(transcribePlacingRef.current)
             setTranscribeOpen(true)
           } else if (isSelectModeRef.current) {
             if (selectedNoteIdsRef.current.size > 0) setSelectedNoteIds(new Set())
@@ -705,22 +579,7 @@ export function ScoreEditor() {
         case 'Delete':
           e.preventDefault()
           if (isSelectModeRef.current && selectedNoteIdsRef.current.size > 0) {
-            // Delete using current score ref to avoid stale closure
-            const sc = scoreRef.current
-            const byEvent = selectionByEvent(selectedNoteIdsRef.current)
-            const edits: { partId: string; measureId: string; notes: NoteEvent[] }[] = []
-            for (const part of sc.parts) {
-              for (let mIdx = 0; mIdx < part.measures.length; mIdx++) {
-                const measure = part.measures[mIdx]
-                if (!measure.notes.some(n => byEvent.has(n.id))) continue
-                // Remove selected noteheads (emptied chords drop out), then shift the rest
-                // left (no in-place rests), like collapsePending.
-                const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, sc.globalTimeSig), measure.id)
-                edits.push({ partId: part.id, measureId: measure.id, notes })
-              }
-            }
-            if (edits.length) dispatch({ type: 'APPLY_MEASURE_NOTES', edits })
-            setSelectedNoteIds(new Set())
+            selectionOpsRef.current.deleteSelected()
             break
           }
           enterDeleteMode(prev => !prev)
@@ -729,7 +588,7 @@ export function ScoreEditor() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [undo, redo])
+  }, [undo, redo, setSelectedNoteIds])
 
   const handleNotePlaced = () => {
     setIsDotted(false)
@@ -840,40 +699,6 @@ export function ScoreEditor() {
   const toggleAnnotationMode = () => handleAnnotationToggle(!annotationEntry)
   const toggleAnnotationModeRef = useRef(toggleAnnotationMode)
   toggleAnnotationModeRef.current = toggleAnnotationMode
-  const deleteSelectedNotes = () => {
-    if (selectedNoteIds.size === 0) return
-    const byEvent = selectionByEvent(selectedNoteIds)
-    const edits: { partId: string; measureId: string; notes: NoteEvent[] }[] = []
-    for (const part of score.parts) {
-      for (let mIdx = 0; mIdx < part.measures.length; mIdx++) {
-        const measure = part.measures[mIdx]
-        if (!measure.notes.some(n => byEvent.has(n.id))) continue
-        // Remove selected noteheads (emptied chords drop out) and shift the rest left.
-        const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, score.globalTimeSig), measure.id)
-        edits.push({ partId: part.id, measureId: measure.id, notes })
-      }
-    }
-    if (edits.length) dispatch({ type: 'APPLY_MEASURE_NOTES', edits })
-    setSelectedNoteIds(new Set())
-  }
-
-  // Group the selected events into a tuplet. Requires ≥2 events within a single measure;
-  // the reducer enforces same-voice + contiguity and silently no-ops otherwise.
-  const makeSelectedTuplet = (played: number, inSpaceOf: number) => {
-    const ids = new Set(selectionByEvent(selectedNoteIds).keys())
-    if (ids.size < 2) return
-    for (const part of score.parts) {
-      for (const measure of part.measures) {
-        const inMeasure = measure.notes.filter(n => ids.has(n.id))
-        if (inMeasure.length === 0) continue
-        if (inMeasure.length !== ids.size) return // selection spans measures — bail
-        dispatch({ type: 'CREATE_TUPLET', partId: part.id, measureId: measure.id, memberIds: inMeasure.map(n => n.id), played, inSpaceOf })
-        setSelectedNoteIds(new Set())
-        return
-      }
-    }
-  }
-
   const handleTieComplete = () => setIsTieMode(false)
   const handleFillComplete = () => setIsFillMode(false)
   const handleInsertComplete = () => setIsInsertMode(false)
@@ -884,33 +709,40 @@ export function ScoreEditor() {
 
   const openTranscribe = () => {
     if (status === 'playing') pause()
-    if (transcribePlacing) { setTranscribeRestore(transcribePlacing); setTranscribePlacing(null) }
+    if (transcribePlacing) parkTranscription(transcribePlacing)
     else if (!transcribeRestore) setTranscribeInstrument(defaultTranscribeInstrument(score, selectedNoteIds, aiCursorRef.current?.partId))
     setTranscribeOpen(true)
   }
-  const approveTranscription = (events: BeatEvent[]) => {
+  const approveTranscription = (events: BeatEvent[], slurs: EventSlur[] = [], keySig?: KeySig) => {
     // Placement is a tool mode of its own: clear the others so clicks only pick a gap.
     setIsTieMode(false); setIsFillMode(false); setIsDeleteMode(false); setIsBroomMode(false)
     setIsInsertMode(false); setIsSelectMode(false); setIsSharpshooterMode(false)
     setTupletEntry(false); setAnnotationEntry(false); setSelectedNoteIds(new Set())
     setTranscribeOpen(false)
-    setTranscribePlacing(events)
+    setTranscribePlacing({ events, slurs, keySig })
   }
   const cancelTranscribePlacing = () => {
-    setTranscribeRestore(transcribePlacing)
-    setTranscribePlacing(null)
+    if (transcribePlacing) parkTranscription(transcribePlacing)
+    else setTranscribePlacing(null)
     setTranscribeOpen(true)
   }
   const handleTranscribePlace = (partId: string, measureIndex: number, gapIndex: number) => {
-    const events = transcribePlacingRef.current
-    if (!events) return
-    const plan = planRippleInsert({ score: scoreRef.current, partId, measureIndex, gapIndex, events, seed: `tx${Date.now().toString(36)}` })
+    const pending = transcribePlacingRef.current
+    if (!pending) return
+    const prepared = pending.keySig
+      ? prepareSungKeyInsert(scoreRef.current, { partId, measureIndex, keySig: pending.keySig })
+      : null
+    const plan = planRippleInsert({
+      score: prepared?.score ?? scoreRef.current, partId, measureIndex, gapIndex,
+      events: pending.events, slurs: pending.slurs, seed: `tx${Date.now().toString(36)}`,
+    })
     if (!plan.ok) { showToastRef.current(RIPPLE_REFUSAL_MESSAGES[plan.reason]); return }
-    dispatchBatch(plan.actions)   // one undo step
+    dispatchBatch([...(prepared?.actions ?? []), ...plan.actions])   // one undo step
     setTranscribePlacing(null)
     setTranscribeRestore(null)
+    setTranscribeRestoreKey(null)
     setTranscribeKey(k => k + 1)  // fresh popup next time
-    showToastRef.current(`Inserted ${events.length} note${events.length === 1 ? '' : 's'}`)
+    showToastRef.current(`Inserted ${pending.events.length} note${pending.events.length === 1 ? '' : 's'}`)
   }
 
   // Accumulate pending red rests across strokes; a re-touched measure's entry is
@@ -1019,15 +851,7 @@ export function ScoreEditor() {
     },
     advanceOnPlace,
     transposedView,
-    selectedNoteIds,
-    onSelectionChange: setSelectedNoteIds,
-    selectionDrag,
-    onSelectDragStart: handleSelectDragStart,
-    onSelectContribute: handleSelectContribute,
-    onMoveSelectionSteps: moveSelectionDiatonic,
-    moveDragKeys: moveDragPreview?.keys,
-    moveDragSteps: moveDragPreview?.steps ?? 0,
-    onMoveDragActive: handleMoveDragActive,
+    ...selection.canvasProps,
     // Read tempo from displayScore (not live score) so AI-staged SET_TEMPO / SET_MEASURE_TEMPO
     // edits preview instantly on the staff, same as notes/ties/glyphs. Falls back to live score
     // when nothing is staged (displayScore === score).
@@ -1096,20 +920,7 @@ export function ScoreEditor() {
         />
         </div>
       )}
-      {/* Cross-track rubber band: one box in client coords so it spans every staff seamlessly. */}
-      {selectionDrag && (
-        <div
-          className="fixed pointer-events-none z-50"
-          style={{
-            left: Math.min(selectionDrag.sx, selectionDrag.cx),
-            top: Math.min(selectionDrag.sy, selectionDrag.cy),
-            width: Math.abs(selectionDrag.cx - selectionDrag.sx),
-            height: Math.abs(selectionDrag.cy - selectionDrag.sy),
-            background: 'rgba(139,92,246,0.08)',
-            border: '1.5px dashed rgba(139,92,246,0.8)',
-          }}
-        />
-      )}
+      <SelectionRubberBand drag={selection.selectionDrag} />
       {/* Transient toast (copy confirmation, etc.) — floats at the top, fades in. */}
       {toast && (
         <div
@@ -1166,8 +977,8 @@ export function ScoreEditor() {
           pageView={pageView}
           onPageViewChange={changePageView}
           selectedNoteCount={selectedNoteIds.size}
-          onDeleteSelected={deleteSelectedNotes}
-          onMakeTuplet={makeSelectedTuplet}
+          onDeleteSelected={selection.deleteSelected}
+          onMakeTuplet={selection.makeTuplet}
           hasPendingRests={!!pendingRests}
           onCollapseRests={collapsePending}
           globalTimeSig={score.globalTimeSig}
@@ -1476,6 +1287,7 @@ export function ScoreEditor() {
         restoreEvents={transcribeRestore}
         onClearRestore={() => setTranscribeRestore(null)}
         onApprove={approveTranscription}
+        onAdoptSungKey={keySig => dispatch({ type: 'SET_GLOBAL_KEY_SIG', keySig })}
       />
 
       <RemoveTrackDialog

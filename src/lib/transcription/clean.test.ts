@@ -10,20 +10,13 @@ describe('cleanNotes', () => {
     expect(cleanNotes([pe(60, 0, 0.5, { amplitude: 0.1 }), pe(62, 0.5, 1)], { tempo: 120 }).map(n => n.midi)).toEqual([62])
   })
 
-  it('corrects a singer who is uniformly ~40 cents flat', () => {
-    // Detector rounds a 40¢-flat D (61.6) up to 62 with cents −40 — fine — but a 60¢-flat D
-    // reads as C#(61) +40¢. With a −45¢ global offset both land on D.
-    const evs = [pe(62, 0, 0.4, { cents: -40 }), pe(61, 0.5, 0.9, { cents: 45 }), pe(64, 1, 1.4, { cents: -50 }), pe(65, 1.5, 2, { cents: -45 })]
-    expect(cleanNotes(evs, { tempo: 120 }).map(n => n.midi)).toEqual([62, 62, 64, 65])
+  it('takes the detector\'s pitch as decided (cents are not re-rounded)', () => {
+    const evs = [pe(62, 0, 0.4, { cents: -48 }), pe(64, 0.5, 0.9, { cents: 45 }), pe(65, 1, 1.4, { cents: -50 })]
+    expect(cleanNotes(evs, { tempo: 120 }).map(n => n.midi)).toEqual([62, 64, 65])
   })
 
-  it('leaves an in-tune singer alone', () => {
-    const evs = [pe(60, 0, 0.5, { cents: 5 }), pe(62, 0.5, 1, { cents: -8 }), pe(64, 1, 1.5, { cents: 3 })]
-    expect(cleanNotes(evs, { tempo: 120 }).map(n => n.midi)).toEqual([60, 62, 64])
-  })
-
-  it('merges a vibrato sliver into the held note', () => {
-    const evs = [pe(67, 0, 0.6), pe(68, 0.62, 0.7), pe(67, 0.71, 1.2)]
+  it('a blip between two halves of a held note is dropped and the note re-joined', () => {
+    const evs = [pe(67, 0, 0.6), pe(68, 0.6, 0.64), pe(67, 0.65, 1.2)]
     const out = cleanNotes(evs, { tempo: 100 })
     expect(out).toHaveLength(1)
     expect(out[0]).toMatchObject({ midi: 67, startSec: 0, endSec: 1.2 })
@@ -34,9 +27,21 @@ describe('cleanNotes', () => {
     expect(out).toHaveLength(2)
   })
 
-  it('fixes an isolated octave jump', () => {
-    const out = cleanNotes([pe(62, 0, 0.4), pe(75, 0.5, 0.9), pe(64, 1, 1.4)], { tempo: 120 })
+  it('keeps a re-attacked repeated note however short the gap', () => {
+    const out = cleanNotes([pe(64, 0, 0.59), pe(64, 0.6, 1.2, { reattack: true })], { tempo: 100 })
+    expect(out).toHaveLength(2)
+    expect(out[0].reattack).toBeUndefined()
+    expect(out[1].reattack).toBe(true)
+  })
+
+  it('fixes an isolated short octave blip', () => {
+    const out = cleanNotes([pe(62, 0, 0.4), pe(75, 0.5, 0.6), pe(64, 1, 1.4)], { tempo: 120 })
     expect(out.map(n => n.midi)).toEqual([62, 63, 64])
+  })
+
+  it('keeps a held octave leap and back', () => {
+    const out = cleanNotes([pe(69, 0, 0.4), pe(57, 0.5, 0.9), pe(69, 1, 1.4)], { tempo: 120 })
+    expect(out.map(n => n.midi)).toEqual([69, 57, 69])
   })
 
   it('does not "fix" a real leap', () => {

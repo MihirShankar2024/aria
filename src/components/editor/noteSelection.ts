@@ -1,4 +1,6 @@
-import type { NoteEvent, Pitch } from '../../types/score'
+import type { NoteEvent, Pitch, Score } from '../../types/score'
+import { normalizeMeasureRests } from '../../lib/rests'
+import { effectiveTimeSigAt } from '../../lib/beats'
 
 // Per-notehead selection model. Selection sets carry composite keys instead of bare
 // event ids, so a chord can be partially selected:
@@ -112,6 +114,85 @@ export function deleteSelectedPitches(
     // else: every pitch removed → drop the event entirely
   }
   return out
+}
+
+// Grouping offered for a selection of two or more events (the Select tool's tuplet button).
+export const TUPLET_PRESETS: { played: number; inSpaceOf: number; label: string }[] = [
+  { played: 3, inSpaceOf: 2, label: 'triplet (3:2)' },
+  { played: 5, inSpaceOf: 4, label: 'quintuplet (5:4)' },
+  { played: 6, inSpaceOf: 4, label: 'sextuplet (6:4)' },
+  { played: 7, inSpaceOf: 8, label: 'septuplet (7:8)' },
+]
+
+export type MeasureNotesEdit = { partId: string; measureId: string; notes: NoteEvent[] }
+
+// Score-wide selection operations, shared by every editor that hosts the Select tool. Each
+// returns plain data (events / `APPLY_MEASURE_NOTES` edits) so the caller dispatches one undo step.
+
+// The selected material in score order, for the clipboard: whole rests and fully-selected
+// notes as-is; a partially-selected chord keeps only its selected pitches.
+export function selectedEvents(score: Score, sel: Set<string>): NoteEvent[] {
+  const byEvent = selectionByEvent(sel)
+  const events: NoteEvent[] = []
+  for (const part of score.parts) {
+    for (const measure of part.measures) {
+      for (const ev of measure.notes) {
+        const s = byEvent.get(ev.id)
+        if (!s) continue
+        if (ev.type === 'rest' || s === 'all') { events.push(ev); continue }
+        const pitches = ev.pitches.filter((_, i) => s.has(i))
+        if (pitches.length) events.push({ ...ev, pitches })
+      }
+    }
+  }
+  return events
+}
+
+// Remove the selected noteheads (emptied chords drop out) and shift the rest of each measure
+// left — no in-place rests.
+export function deleteSelectionEdits(score: Score, sel: Set<string>): MeasureNotesEdit[] {
+  const byEvent = selectionByEvent(sel)
+  const edits: MeasureNotesEdit[] = []
+  for (const part of score.parts) {
+    for (let mIdx = 0; mIdx < part.measures.length; mIdx++) {
+      const measure = part.measures[mIdx]
+      if (!measure.notes.some(n => byEvent.has(n.id))) continue
+      const notes = normalizeMeasureRests(deleteSelectedPitches(measure.notes, byEvent), effectiveTimeSigAt(part.measures, mIdx, score.globalTimeSig), measure.id)
+      edits.push({ partId: part.id, measureId: measure.id, notes })
+    }
+  }
+  return edits
+}
+
+// Re-pitch every selected notehead with `fn`; `newKeys` re-keys the selection after each chord
+// re-sorts so the same physical heads stay selected.
+export function moveSelectionEdits(score: Score, sel: Set<string>, fn: (pitch: Pitch) => Pitch): { edits: MeasureNotesEdit[]; newKeys: string[] } {
+  const byEvent = selectionByEvent(sel)
+  const edits: MeasureNotesEdit[] = []
+  const newKeys: string[] = []
+  for (const part of score.parts) {
+    for (const measure of part.measures) {
+      if (!measure.notes.some(n => byEvent.has(n.id))) continue
+      const res = moveSelectedPitches(measure.notes, byEvent, fn)
+      edits.push({ partId: part.id, measureId: measure.id, notes: res.notes })
+      newKeys.push(...res.newKeys)
+    }
+  }
+  return { edits, newKeys }
+}
+
+// Every notehead (and rest) in the score.
+export function allSelectionKeys(score: Score): Set<string> {
+  const keys = new Set<string>()
+  for (const part of score.parts) {
+    for (const measure of part.measures) {
+      for (const ev of measure.notes) {
+        if (ev.type === 'rest') { keys.add(selKey(ev.id)); continue }
+        ev.pitches.forEach((_, i) => keys.add(selKey(ev.id, i)))
+      }
+    }
+  }
+  return keys
 }
 
 // Selection sets are rebuilt from scratch on every contribution, so identity is never a

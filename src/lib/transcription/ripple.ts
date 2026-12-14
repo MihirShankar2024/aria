@@ -1,7 +1,7 @@
 import type { NoteEvent, Score, Tie } from '../../types/score'
 import type { ScoreAction } from '../../state/actions'
-import { notate, readBeatEvents, toUnits, fromUnits } from './notate'
-import type { BeatEvent } from './types'
+import { notate, readBeatEvents, toUnits, fromUnits, type NotateResult } from './notate'
+import type { BeatEvent, EventSlur } from './types'
 
 export type RippleRefusal = 'no-part' | 'no-measure' | 'two-voices' | 'tuplet' | 'empty'
 
@@ -29,6 +29,9 @@ export function planRippleInsert(args: {
   /** Index into `measures[measureIndex].notes` — the Insert-mode gap. */
   gapIndex: number
   events: BeatEvent[]
+  /** Slurs from the review staff, as indices into `events`. Omitted when the caller has none
+   *  (lead-in rests pass `events: []`). Retargeted onto the outer written pieces after `notate`. */
+  slurs?: EventSlur[]
   /** Silence to insert, in sixteenths: the span pushed in is max(melody end, this). With no
    *  events it inserts pure rest (the popup's "lead-in rests"). */
   restUnits?: number
@@ -99,11 +102,57 @@ export function planRippleInsert(args: {
   }
   actions.push({ type: 'APPLY_MEASURE_NOTES', edits })
   for (const t of brokenTies) actions.push({ type: 'REMOVE_TIE', partId, tieId: t.id })
-  if (res.ties.length) actions.push({ type: 'ADD_TIES', partId, ties: res.ties })
+  const tiesOut = [...res.ties, ...slursForMelody(res, seed, events.length, args.slurs ?? [])]
+  if (tiesOut.length) actions.push({ type: 'ADD_TIES', partId, ties: tiesOut })
 
   const melodyPrefix = new Set(events.map((_, i) => `${seed}:e${i}.`))
   const insertedNoteIds = res.noteIds.filter(id => [...melodyPrefix].some(p => id.startsWith(p)))
   return { ok: true, actions, insertedNoteIds, lastIndex: res.lastIndex }
+}
+
+/**
+ * Retarget review slurs onto the notes `notate` just wrote. Melody event i's pieces are
+ * `${seed}:e${i}.*` (keep is cleared on the way in). The curve runs from the first piece of
+ * the start event to the last piece of the end event, so a slur drawn on a tied continuation
+ * widens to the outer sounding note. Spans that land on one event are duration ties `notate`
+ * already emitted — not copied again.
+ */
+function slursForMelody(res: NotateResult, seed: string, eventCount: number, slurs: EventSlur[]): Tie[] {
+  if (slurs.length === 0 || eventCount === 0) return []
+  const pieces: { note: string; pitch: string }[][] = Array.from({ length: eventCount }, () => [])
+  const prefix = `${seed}:e`
+  for (let m = 0; m <= res.lastIndex; m++) {
+    for (const e of res.perMeasure.get(m) ?? []) {
+      if (e.type !== 'note' || !e.id.startsWith(prefix)) continue
+      const rest = e.id.slice(prefix.length)
+      const dot = rest.indexOf('.')
+      if (dot <= 0) continue
+      const idx = Number(rest.slice(0, dot))
+      if (!Number.isInteger(idx) || idx < 0 || idx >= eventCount) continue
+      const pitch = e.pitches[0]?.id
+      if (!pitch) continue
+      pieces[idx].push({ note: e.id, pitch })
+    }
+  }
+  const seen = new Set(res.ties.map(t => `${t.from.note}|${t.from.pitch}>${t.to.note}|${t.to.pitch}`))
+  const out: Tie[] = []
+  for (const span of slurs) {
+    let fromI = span.fromEventIndex
+    let toI = span.toEventIndex
+    if (fromI > toI) [fromI, toI] = [toI, fromI]
+    if (fromI === toI || fromI < 0 || toI >= eventCount) continue
+    const fromPieces = pieces[fromI]
+    const toPieces = pieces[toI]
+    if (!fromPieces?.length || !toPieces?.length) continue
+    const from = fromPieces[0]
+    const to = toPieces[toPieces.length - 1]
+    if (from.note === to.note) continue
+    const key = `${from.note}|${from.pitch}>${to.note}|${to.pitch}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ id: `${seed}:slur${fromI}-${toI}`, from, to })
+  }
+  return out
 }
 
 // Same letter+octave on both ends = a tie (sustain); otherwise it is a slur.

@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import type { PitchEvent } from '../../types/audio'
-import { transcribe, buildPreviewScore, previewToEvents, bestOctaveShift } from './pipeline'
+import { transcribe, buildPreviewScore, previewToEvents, bestOctaveShift, legatoGroups, legatoTies } from './pipeline'
 import { getInstrument } from '../instruments'
-import { toUnits } from './notate'
+import { toUnits, fromUnits } from './notate'
+import type { BeatEvent } from './types'
 
 const T44 = { beats: 4, beatType: 4 }
 const C = { fifths: 0, mode: 'major' as const }
@@ -51,6 +52,64 @@ describe('transcription pipeline', () => {
   it('an empty take gives one empty bar', () => {
     const score = buildPreviewScore([], { tempo: 120, timeSig: T44, keySig: C, instrument: 'piano', clef: 'treble', seed: 'pv' })
     expect(score.parts[0].measures).toHaveLength(1)
+  })
+
+  it('does not write legato slurs onto the preview; the helper still finds the group', () => {
+    const events: BeatEvent[] = [
+      { onset: fromUnits(0), length: fromUnits(4), pitches: [{ midi: 60 }] },
+      { onset: fromUnits(4), length: fromUnits(4), pitches: [{ midi: 62 }], slurredIn: true },
+      { onset: fromUnits(8), length: fromUnits(4), pitches: [{ midi: 64 }], slurredIn: true },
+    ]
+    const score = buildPreviewScore(events, { tempo: 120, timeSig: T44, keySig: C, instrument: 'piano', clef: 'treble', seed: 'pv' })
+    expect(score.parts[0].ties?.some(t => t.id.startsWith('legato:'))).toBeFalsy()
+    expect(legatoGroups(events)).toEqual([{ fromEventIndex: 0, toEventIndex: 2 }])
+    const [mark] = legatoTies(events, score)
+    expect(mark.id).toBe('legato:0-2')
+    expect(mark.from).toEqual({ note: 'pv:e0.0', pitch: 'pv:e0.0.p0' })
+    expect(mark.to).toEqual({ note: 'pv:e2.0', pitch: 'pv:e2.0.p0' })
+  })
+})
+
+const ev = (onset: number, length: number, flags: Partial<BeatEvent> = {}): BeatEvent =>
+  ({ onset: fromUnits(onset), length: fromUnits(length), pitches: [{ midi: 60 }], ...flags })
+
+describe('legatoGroups', () => {
+  it('joins a contiguous run whose later notes were slurred in, and stops at a reattack or a gap', () => {
+    expect(legatoGroups([
+      ev(0, 4),
+      ev(4, 4, { slurredIn: true }),
+      ev(8, 4, { slurredIn: true }),
+    ])).toEqual([{ fromEventIndex: 0, toEventIndex: 2 }])
+
+    expect(legatoGroups([
+      ev(0, 4),
+      ev(4, 4, { slurredIn: true }),
+      ev(8, 4, { slurredIn: true, reattack: true }),
+    ])).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+
+    expect(legatoGroups([
+      ev(0, 4),
+      ev(4, 4, { slurredIn: true }),
+      ev(10, 4, { slurredIn: true }),
+    ])).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+
+    expect(legatoGroups([
+      ev(0, 4),
+      ev(8, 4, { slurredIn: true }),
+    ])).toEqual([])
+  })
+
+  it('a split note\'s legato slur runs from the first piece to the last piece of the end event', () => {
+    const events: BeatEvent[] = [
+      { onset: fromUnits(12), length: fromUnits(6), pitches: [{ midi: 67 }] },
+      { onset: fromUnits(18), length: fromUnits(4), pitches: [{ midi: 69 }], slurredIn: true },
+    ]
+    const score = buildPreviewScore(events, { tempo: 120, timeSig: T44, keySig: C, instrument: 'piano', clef: 'treble', seed: 'pv' })
+    expect(legatoGroups(events)).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+    const [mark] = legatoTies(events, score)
+    expect(mark.from.note).toBe('pv:e0.0')
+    expect(mark.to.note).toBe('pv:e1.0')
+    expect(score.parts[0].ties?.some(t => t.from.note === 'pv:e0.0' && t.to.note === 'pv:e0.1')).toBe(true)
   })
 })
 

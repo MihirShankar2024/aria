@@ -36,60 +36,89 @@ const OFFSET_TO_ACC: Record<number, Pitch['accidental']> = {
   2: 'double_sharp', 1: 'sharp', 0: 'natural', '-1': 'flat', '-2': 'double_flat',
 }
 
+const mod = (n: number, m: number) => ((n % m) + m) % m
+
 // Transpose by a musical *interval* (so spelling stays diatonic), as opposed to the
-// chromatic re-spell above. Shifts the letter by the interval's diatonic-step count
-// and re-derives the accidental. Used by concert/written conversion, where the key
-// signature is transposed alongside (see transposeKeyFifths), so:
+// chromatic re-spell above. The interval is `semitones` wide and `intervalFifths` steps
+// around the circle of fifths (M2 = +2, d3 = -10: both 2 semitones, different letters).
+// Used by concert/written conversion, where the key signature is moved by the same
+// `intervalFifths` (see writtenTransposition), so:
 //  - a key-implied note (accidental null) keeps null and rides the transposed key sig;
 //  - an explicitly-altered note keeps its exact sounding pitch (concert +/- interval).
-function transposeInterval(pitch: Pitch, semitones: number): Pitch {
-  if (semitones === 0) return pitch
-  // Each semitone ~ 7 fifths ~ 4/7 of a letter; round to the interval's letter span.
-  const letterSteps = Math.round((semitones * 7) / 12)
-  const shifted = diatonicStep(pitch, letterSteps)
+function transposeInterval(pitch: Pitch, semitones: number, intervalFifths: number): Pitch {
+  if (semitones === 0 && intervalFifths === 0) return pitch
+  // Nearest letter span to the interval's width whose letter class matches its fifths
+  // (each fifth moves 4 letters): M2 → 1 letter, d3 → 2 letters.
+  const generic = Math.round((semitones * 7) / 12)
+  let adjust = mod(4 * intervalFifths - generic, 7)
+  if (adjust > 3) adjust -= 7
+  let shifted = diatonicStep(pitch, generic + adjust)
   if (pitch.accidental === null) {
     return { ...shifted, accidental: null, id: pitch.id }
   }
-  const offset = (pitchToMidi(pitch) + semitones) - pitchToMidi({ ...shifted, accidental: null })
-  return { ...shifted, accidental: OFFSET_TO_ACC[offset] ?? 'natural', id: pitch.id }
+  const target = pitchToMidi(pitch) + semitones
+  let offset = target - pitchToMidi({ ...shifted, accidental: null })
+  // Beyond a double accidental (e.g. concert C♭ moved by a d3 = E♭♭♭): step to the
+  // neighbouring letter so the note keeps its sound.
+  while (Math.abs(offset) > 2) {
+    shifted = diatonicStep(shifted, Math.sign(offset))
+    offset = target - pitchToMidi({ ...shifted, accidental: null })
+  }
+  return { ...shifted, accidental: OFFSET_TO_ACC[offset], id: pitch.id }
 }
 
-// Transpose a key signature (in fifths) by `semitones`. Each semitone moves 7 steps
-// around the circle of fifths; we pick the minimal-accidental spelling and wrap any
-// overflow into the displayable [-7, 7] range enharmonically.
+/**
+ * The written key for a concert key on an instrument sounding `semitones` below its written
+ * pitch, plus the interval (in fifths) that notes in that key must move by so their spelling
+ * agrees with it. The key moves by the plain interval (M2 = +2 fifths); if that lands beyond
+ * six sharps/flats it is respelled enharmonically (8♯ → 4♭, 7♯ → 5♭), and the notes then move
+ * by the matching enharmonic interval (d3 instead of M2) so they don't fight the signature.
+ * Octave transpositions (no shift around the circle) keep the concert key as-is.
+ */
+export function writtenTransposition(concertFifths: number, semitones: number): { fifths: number; intervalFifths: number } {
+  let shift = mod(semitones * 7, 12)   // 0..11
+  if (shift > 6) shift -= 12            // -> [-5, 6]
+  let fifths = concertFifths + shift
+  if (shift !== 0) {
+    while (fifths > 6) fifths -= 12
+    while (fifths < -6) fifths += 12
+  }
+  return { fifths, intervalFifths: fifths - concertFifths }
+}
+
+// Transpose a key signature (in fifths) by `semitones`; see writtenTransposition.
 export function transposeKeyFifths(fifths: number, semitones: number): number {
-  let shift = ((semitones * 7) % 12 + 12) % 12   // 0..11
-  if (shift > 6) shift -= 12                       // -> [-5, 6]
-  let result = fifths + shift
-  while (result > 7) result -= 12
-  while (result < -7) result += 12
-  return result
+  return writtenTransposition(fifths, semitones).fifths
 }
 
 // Pitch-level conversions. A click in transposed view yields a written pitch that must
 // be stored as concert (writtenPitchToConcert); the reverse spells a stored concert
 // pitch for hit-testing against the written display. No-ops for non-transposing parts.
-export function writtenPitchToConcert(pitch: Pitch, instrumentKey: string): Pitch {
-  return transposeInterval(pitch, -getInstrument(instrumentKey).transposition)
+// `concertFifths` is the CONCERT key in effect where the pitch sits (both directions):
+// it decides the enharmonic interval, so written spelling matches the written key.
+export function writtenPitchToConcert(pitch: Pitch, instrumentKey: string, concertFifths: number): Pitch {
+  const semitones = getInstrument(instrumentKey).transposition
+  if (semitones === 0) return pitch
+  return transposeInterval(pitch, -semitones, -writtenTransposition(concertFifths, semitones).intervalFifths)
 }
 
-export function concertPitchToWritten(pitch: Pitch, instrumentKey: string): Pitch {
-  return transposeInterval(pitch, getInstrument(instrumentKey).transposition)
+export function concertPitchToWritten(pitch: Pitch, instrumentKey: string, concertFifths: number): Pitch {
+  const semitones = getInstrument(instrumentKey).transposition
+  if (semitones === 0) return pitch
+  return transposeInterval(pitch, semitones, writtenTransposition(concertFifths, semitones).intervalFifths)
 }
 
 // Convert a concert-pitch note to the written pitch for a transposing instrument.
 // e.g. concert C4 → written D4 for Bb trumpet (transposition = +2)
-export function concertToWritten(note: Note, instrumentKey: string): Note {
-  const instrument = getInstrument(instrumentKey)
-  if (instrument.transposition === 0) return note
-  return { ...note, pitches: note.pitches.map(p => transposeInterval(p, instrument.transposition)) }
+export function concertToWritten(note: Note, instrumentKey: string, concertFifths: number): Note {
+  if (getInstrument(instrumentKey).transposition === 0) return note
+  return { ...note, pitches: note.pitches.map(p => concertPitchToWritten(p, instrumentKey, concertFifths)) }
 }
 
 // Convert a written pitch for a transposing instrument back to concert pitch.
-export function writtenToConcert(note: Note, instrumentKey: string): Note {
-  const instrument = getInstrument(instrumentKey)
-  if (instrument.transposition === 0) return note
-  return { ...note, pitches: note.pitches.map(p => transposeInterval(p, -instrument.transposition)) }
+export function writtenToConcert(note: Note, instrumentKey: string, concertFifths: number): Note {
+  if (getInstrument(instrumentKey).transposition === 0) return note
+  return { ...note, pitches: note.pitches.map(p => writtenPitchToConcert(p, instrumentKey, concertFifths)) }
 }
 
 // Display helpers: turn a part's concert-pitch measures/key into the written
@@ -101,12 +130,18 @@ export function transposeKeySigForDisplay(keySig: KeySig, instrumentKey: string)
   return { ...keySig, fifths: transposeKeyFifths(keySig.fifths, instrument.transposition) }
 }
 
-export function transposeMeasuresForDisplay(measures: Measure[], instrumentKey: string): Measure[] {
+// `concertKeySig` is the concert key in effect at measures[0] (the global key for a whole
+// part, the slice's effective key for a system); mid-run key changes are tracked from there.
+export function transposeMeasuresForDisplay(measures: Measure[], instrumentKey: string, concertKeySig: KeySig): Measure[] {
   const instrument = getInstrument(instrumentKey)
   if (instrument.transposition === 0) return measures
-  return measures.map(m => ({
-    ...m,
-    keySig: m.keySig ? transposeKeySigForDisplay(m.keySig, instrumentKey) : m.keySig,
-    notes: m.notes.map(e => (e.type === 'note' ? concertToWritten(e, instrumentKey) : e)),
-  }))
+  let concertFifths = concertKeySig.fifths
+  return measures.map(m => {
+    if (m.keySig) concertFifths = m.keySig.fifths
+    return {
+      ...m,
+      keySig: m.keySig ? transposeKeySigForDisplay(m.keySig, instrumentKey) : m.keySig,
+      notes: m.notes.map(e => (e.type === 'note' ? concertToWritten(e, instrumentKey, concertFifths) : e)),
+    }
+  })
 }

@@ -2,6 +2,7 @@ import * as Tone from 'tone'
 import type { TimeSig } from '../../types/score'
 import { measureCapacity } from '../beats'
 import { isCompound } from '../rests'
+import { CLICK_BEAT_MIDI, CLICK_DOWNBEAT_MIDI } from '../transcription/clicks'
 
 export interface ClickHandle {
   /** Audio-context time (s) of beat 1 of the first bar AFTER the count-in. */
@@ -46,7 +47,8 @@ export async function startClick(opts: {
     const total = Math.ceil((countIn * barSec + opts.maxSeconds) / beatSec)
     for (let i = 0; i < total; i++) {
       const downbeat = i % clicksPerBar === 0
-      synth.triggerAttackRelease(downbeat ? 'A5' : 'E5', 0.03, start + i * beatSec, downbeat ? 1 : 0.6)
+      const note = Tone.Frequency(downbeat ? CLICK_DOWNBEAT_MIDI : CLICK_BEAT_MIDI, 'midi').toNote()
+      synth.triggerAttackRelease(note, 0.03, start + i * beatSec, downbeat ? 1 : 0.6)
     }
   }
 

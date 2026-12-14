@@ -30,4 +30,18 @@ export interface BeatEvent {
   confidence?: number           // 0–1, from the detector (transcriptions only)
   /** Identity to carry onto the FIRST written piece (rippled existing notes). */
   keep?: { id: string; articulations?: NoteArticulation[] }
+  /** The kept onset began inside the previous sound (no gap, no level dip) at a new pitch. */
+  slurredIn?: boolean
+  /** The detector heard a fresh attack on this onset: it cannot extend a legato group. */
+  reattack?: boolean
+}
+
+/**
+ * A slur carried from the review staff onto the inserted melody, as indices into the
+ * `BeatEvent`s `readBeatEvents` / `previewToEvents` would return. The curve is retargeted
+ * onto the outer written pieces of those events at insert time.
+ */
+export interface EventSlur {
+  fromEventIndex: number
+  toEventIndex: number
 }

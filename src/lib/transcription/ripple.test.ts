@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import type { Measure, Note, NoteEvent, Part, Pitch, Score } from '../../types/score'
+import type { Measure, Note, NoteEvent, Part, Pitch, Score, Tie } from '../../types/score'
 import { scoreReducer } from '../../state/scoreReducer'
 import { planRippleInsert } from './ripple'
-import { fromUnits } from './notate'
+import { buildPreviewScore, previewToEvents, previewSlurSpans, PREVIEW_PART_ID } from './pipeline'
+import { fromUnits, toUnits } from './notate'
 import type { BeatEvent } from './types'
 
 let n = 0
@@ -109,4 +110,125 @@ describe('planRippleInsert', () => {
     expect(show(out.parts[0].measures[0])).toBe('rq r8 8:C~ 8:C q:D 8:E~')
     expect(show(out.parts[0].measures[1])).toBe('8:E q:F r8 rh')
   })
+
+  it('a drawn slur between two different pitches is inserted on the new note ids', () => {
+    const events = melody([0, 4, 60], [4, 4, 62])
+    const preview = previewWithSlur(events, 'pv:e0.0', 'pv:e1.0')
+    const spans = previewSlurSpans(preview)
+    expect(spans).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+    const host = scoreOf(part('p1', [emptyBar(0)]))
+    const plan = planRippleInsert({
+      score: host, partId: 'p1', measureIndex: 0, gapIndex: 0,
+      events: previewToEvents(preview), slurs: spans, seed: 'x',
+    })
+    if (!plan.ok) throw new Error(plan.reason)
+    const out = apply(host, plan.actions)
+    expect(out.parts[0].ties).toContainEqual({
+      id: 'x:slur0-1',
+      from: { note: 'x:e0.0', pitch: 'x:e0.0.p0' },
+      to: { note: 'x:e1.0', pitch: 'x:e1.0.p0' },
+    })
+  })
+
+  it('does not duplicate a duration tie that notate recreates', () => {
+    const events = melody([12, 6, 67])
+    const preview = buildPreviewScore(events, PREVIEW_OPTS)
+    expect(preview.parts[0].ties).toHaveLength(1)
+    expect(previewSlurSpans(preview)).toEqual([])
+    const host = scoreOf(part('p1', [emptyBar(0), emptyBar(1)]))
+    const plan = planRippleInsert({
+      score: host, partId: 'p1', measureIndex: 0, gapIndex: 0,
+      events: previewToEvents(preview),
+      slurs: [{ fromEventIndex: 0, toEventIndex: 0 }],
+      seed: 'x',
+    })
+    if (!plan.ok) throw new Error(plan.reason)
+    const add = plan.actions.find(a => a.type === 'ADD_TIES')
+    expect(add?.type).toBe('ADD_TIES')
+    if (add?.type !== 'ADD_TIES') return
+    expect(add.ties).toHaveLength(1)
+    expect(add.ties[0].id).toBe('x:t0.1.0')
+    expect(add.ties[0].from.note).toBe('x:e0.0')
+    expect(add.ties[0].to.note).toBe('x:e0.1')
+  })
+
+  it('keeps a same-pitch slur that has a different note between its ends', () => {
+    const events = melody([0, 4, 60], [4, 4, 62], [8, 4, 60])
+    const preview = previewWithSlur(events, 'pv:e0.0', 'pv:e2.0')
+    const spans = previewSlurSpans(preview)
+    expect(spans).toEqual([{ fromEventIndex: 0, toEventIndex: 2 }])
+    const host = scoreOf(part('p1', [emptyBar(0)]))
+    const plan = planRippleInsert({
+      score: host, partId: 'p1', measureIndex: 0, gapIndex: 0,
+      events: previewToEvents(preview), slurs: spans, seed: 'x',
+    })
+    if (!plan.ok) throw new Error(plan.reason)
+    const out = apply(host, plan.actions)
+    expect(out.parts[0].ties).toContainEqual({
+      id: 'x:slur0-2',
+      from: { note: 'x:e0.0', pitch: 'x:e0.0.p0' },
+      to: { note: 'x:e2.0', pitch: 'x:e2.0.p0' },
+    })
+    const middle = out.parts[0].measures.flatMap(m => m.notes).find(e => e.id === 'x:e1.0')
+    expect(middle?.type === 'note' && middle.pitches[0].step).toBe('D')
+  })
+
+  it('widens a slur drawn on a tied continuation to the outer written notes', () => {
+    const events = melody([12, 6, 60], [18, 4, 62])
+    const preview = previewWithSlur(events, 'pv:e0.1', 'pv:e1.0')
+    expect(previewSlurSpans(preview)).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+    const host = scoreOf(part('p1', [emptyBar(0), emptyBar(1)]))
+    const plan = planRippleInsert({
+      score: host, partId: 'p1', measureIndex: 0, gapIndex: 0,
+      events: previewToEvents(preview), slurs: previewSlurSpans(preview), seed: 'x',
+    })
+    if (!plan.ok) throw new Error(plan.reason)
+    const out = apply(host, plan.actions)
+    const slur = out.parts[0].ties?.find(t => t.id === 'x:slur0-1')
+    expect(slur).toEqual({
+      id: 'x:slur0-1',
+      from: { note: 'x:e0.0', pitch: 'x:e0.0.p0' },
+      to: { note: 'x:e1.0', pitch: 'x:e1.0.p0' },
+    })
+    expect(out.parts[0].ties?.some(t => t.id === 'x:t0.1.0')).toBe(true)
+  })
+
+  it('keeps slur event indices aligned after a lead-in rest shifts the onsets', () => {
+    const events = melody([0, 4, 60], [4, 4, 62])
+    let preview = previewWithSlur(events, 'pv:e0.0', 'pv:e1.0')
+    const lead = planRippleInsert({
+      score: preview, partId: PREVIEW_PART_ID, measureIndex: 0, gapIndex: 0,
+      events: [], restUnits: 4, seed: 'lead',
+    })
+    if (!lead.ok) throw new Error(lead.reason)
+    preview = apply(preview, lead.actions)
+    const back = previewToEvents(preview)
+    expect(back.map(e => toUnits(e.onset))).toEqual([4, 8])
+    expect(previewSlurSpans(preview)).toEqual([{ fromEventIndex: 0, toEventIndex: 1 }])
+    const host = scoreOf(part('p1', [emptyBar(0), emptyBar(1)]))
+    const plan = planRippleInsert({
+      score: host, partId: 'p1', measureIndex: 0, gapIndex: 0,
+      events: back, slurs: previewSlurSpans(preview), seed: 'x',
+    })
+    if (!plan.ok) throw new Error(plan.reason)
+    const out = apply(host, plan.actions)
+    expect(out.parts[0].ties).toContainEqual({
+      id: 'x:slur0-1',
+      from: { note: 'x:e0.0', pitch: 'x:e0.0.p0' },
+      to: { note: 'x:e1.0', pitch: 'x:e1.0.p0' },
+    })
+  })
 })
+
+const PREVIEW_OPTS = { tempo: 120, timeSig: { beats: 4, beatType: 4 }, keySig: { fifths: 0, mode: 'major' as const }, instrument: 'piano', clef: 'treble' as const, seed: 'pv' }
+
+function previewWithSlur(events: BeatEvent[], fromId: string, toId: string): Score {
+  const score = buildPreviewScore(events, PREVIEW_OPTS)
+  const notes = score.parts[0].measures.flatMap(m => m.notes.filter((e): e is Note => e.type === 'note'))
+  const from = notes.find(e => e.id === fromId)
+  const to = notes.find(e => e.id === toId)
+  if (!from || !to) throw new Error(`missing slur endpoint ${fromId} → ${toId}`)
+  const slur: Tie = { id: 'user-slur', from: { note: from.id, pitch: from.pitches[0].id }, to: { note: to.id, pitch: to.pitches[0].id } }
+  score.parts[0].ties = [...(score.parts[0].ties ?? []), slur]
+  return score
+}

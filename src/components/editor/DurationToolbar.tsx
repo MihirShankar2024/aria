@@ -11,17 +11,11 @@ import { LengthPicker, AccidentalPicker, ArticulationPicker } from './DockPicker
 import { TimeSigPicker } from './TimeSigPicker'
 import { KeySigPicker } from './KeySigPicker'
 import { TempoPicker } from './TempoPicker'
+import { TUPLET_PRESETS } from './noteSelection'
 import type { Duration, Accidental, ArticulationType, TimeSig, KeySig, VoiceNumber } from '../../types/score'
 import type { ScoreAction } from '../../state/actions'
 
 // Tuplet ratio presets: `played` notes in the time of `inSpaceOf`.
-const TUPLET_PRESETS: { played: number; inSpaceOf: number; label: string }[] = [
-  { played: 3, inSpaceOf: 2, label: 'triplet (3:2)' },
-  { played: 5, inSpaceOf: 4, label: 'quintuplet (5:4)' },
-  { played: 6, inSpaceOf: 4, label: 'sextuplet (6:4)' },
-  { played: 7, inSpaceOf: 8, label: 'septuplet (7:8)' },
-]
-
 /** Rich hover bubble for a dock tool: bold name, keybind chip, one-line description. */
 function DockTip({ name, desc, keys, children }: { name: string; desc: ReactNode; keys?: string | string[]; children: ReactNode }) {
   const keyList = keys ? (Array.isArray(keys) ? keys : [keys]) : []

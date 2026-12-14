@@ -169,6 +169,8 @@ export interface ReadResult {
   events: BeatEvent[]
   /** End of the last note, origin-relative, in sixteenth units (0 when there are none). */
   endUnits: number
+  /** Every note of the voice, including tied continuations, → the event it was merged into. */
+  noteEventIndex: Map<string, number>
 }
 
 /**
@@ -194,6 +196,7 @@ export function readBeatEvents(args: {
   const tied = new Set(ties.map(t => `${t.from.note}|${t.from.pitch}>${t.to.note}`))
 
   const events: BeatEvent[] = []
+  const noteEventIndex = new Map<string, number>()
   let pos = 0
   let endUnits = 0
   let chain: { event: BeatEvent; noteId: string; pitchIds: string[] } | null = null
@@ -227,11 +230,12 @@ export function readBeatEvents(args: {
         events.push(event)
         chain = { event, noteId: e.id, pitchIds: e.pitches.map(p => p.id) }
       }
+      noteEventIndex.set(e.id, events.length - 1)
       pos += units
       endUnits = pos
     }
     // An under-filled bar (incomplete voice) still occupies its full length on the timeline.
     if (room > 0) { pos += room; chain = null }
   }
-  return { events, endUnits }
+  return { events, endUnits, noteEventIndex }
 }

@@ -56,7 +56,7 @@ export function staffGroupsFor(score: Score, transposed: boolean): StaffGroup[] 
       staves: [{
         part,
         spec: {
-          measures: transposed ? transposeMeasuresForDisplay(part.measures, part.instrument) : part.measures,
+          measures: transposed ? transposeMeasuresForDisplay(part.measures, part.instrument, score.globalKeySig) : part.measures,
           keySig: transposed ? transposeKeySigForDisplay(score.globalKeySig, part.instrument) : score.globalKeySig,
           timeSig: score.globalTimeSig,
           clef: part.clef ?? 'treble',

@@ -32,5 +32,7 @@ export interface PitchEvent {
   endTime: number           // seconds
   amplitude: number         // 0–1 confidence / velocity
   cents?: number            // median deviation of the sung pitch from midiNote, in cents (may exceed ±50 when the singer is off/drifting)
+  relCents?: number         // the same deviation measured from the singer's own tuning reference (−50…+50 when decoded normally)
   reattack?: boolean        // the detector saw a fresh attack at startTime: never merge into a same-pitch predecessor
+  slurredIn?: boolean       // began inside the previous note's sound (no gap, no level dip): the voice only moved pitch
 }

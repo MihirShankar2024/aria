@@ -1,3 +1,597 @@
+# Musical context pass — borderline pitch and rhythm (plan, 2026-12-13)
+
+Not started. Do not treat this section as implementation notes for work already in the tree.
+
+## Objective
+Before the review pane is built, rewrite two kinds of near-miss so the page the user sees is already the corrected one:
+
+1. A pitch one semitone off, already leaning that way, that the rest of the phrase makes implausible.
+2. A tied sixteenth (or odd gap) in a phrase whose other onsets sit on a coarser grid, when the lateness matches that phrase.
+
+The pass changes the notes. It is not a suggestion and it has no toggle. Spelling stays on `score.globalKeySig`. The melody key from `estimateMelodyKey` / `correctToMelodyKey` is the only scale this pass uses.
+
+## Already in the tree (do not rebuild)
+- `correctToMelodyKey` (`melodyKey.ts`): estimates the take's key; may shift the whole take one semitone when the median |cents| is past 35 and the cents are at the halfway point (≥ 45). Then `snapToKey` moves an **out-of-key** note that leans ≥ 25¢ toward an in-key neighbor. A note already in the key never moves. No key winner → no snap.
+- `quantize` (`quantize.ts`): one Viterbi for the whole take. Position costs are fixed: bar 0, beat 0.15, eighth 0.9, sixteenth 2.2. Odd gaps (5, 7, 9… sixteenths) add 0.6. A silence ≥ `BREATH_SEC` (0.3 s) can become a rest.
+- Legato / drawn slurs: `slurredIn` and `reattack` ride on the kept onset through `cleanNotes` and `quantize`. A pitch or rhythm change must keep those flags on the same onset.
+
+What those pieces still miss, and what this pass is for:
+- `snapToKey` will not move G→A or E→F when both pitch classes are in the estimated key. Neighbor context is the only signal.
+- A single onset ~80 ms off a beat can buy a sixteenth because 2.2 nats is not enough, even when every other onset in the phrase is a quarter. The cost is the same in a run of sixteenths, so raising it globally deletes real sixteenths (`quantize.test.ts` already holds ±60 ms quarters and dotted rhythms; the hole is one outlier in an otherwise coarse phrase).
+
+## Locked rules
+- At most **one semitone** of pitch change. A whole tone (G heard as A) is out of scope.
+- A candidate is illegal when the sung pitch is too far from its center:
+  - note ≥ one eighth at the take tempo: residual > **65¢**
+  - shorter note: residual > **80¢**
+  - Residual to step `s` (±1) is `|relCents - 100·s|`. A centered note (about 0¢) is 100¢ from either neighbor and **cannot move**, long or short.
+  - A long note must already lean by about 35¢ (60¢ from the neighbor). A short note must lean by about 20¢.
+- No notes are added or deleted. `slurredIn`, `reattack`, and the cent fields stay with the onset. A pitch step subtracts `100·s` from `cents` and `relCents`, same as the whole-take shift.
+- No estimated key → the pitch half does not run. The rhythm half still runs.
+- In minor, "in key" is the same set `snapToKey` uses: natural minor plus raised 6th and raised 7th. A leading tone a semitone under the tonic is in key.
+- The written signature is not changed. A G-major melody on a C score still spells F♯ as an accidental.
+- User eighth-grid (`grid: 2`) stays in force. This pass does not put sixteenths back.
+- Hand-set weights only. No second audio model, no learned fit, until the tests below are green and a real take still fails.
+
+## Where it runs
+```
+detect → correctToMelodyKey (shift + snap)
+      → contextual pitches (new; cents still present)
+      → cleanNotes
+      → quantize pass 1 (today's costs, whole take, tempo track)
+      → per-phrase re-decode (new; tempo track frozen)
+      → octave placement → notate with the score key → review
+```
+Pitch context lives in a new pure module `src/lib/transcription/context.ts`, called from `cleanTake` while `relCents` still exist. Rhythm context stays inside `quantize` so bar position and the frozen tempo come from one decoder. Re-estimate the melody key on the post-snap pitches; if that returns null, skip the pitch half.
+
+## Pitch half
+Phrase = notes between gaps ≥ 0.3 s (end of one note to start of the next). Each phrase is its own Viterbi. Candidates per note: the decoded pitch and ±1, minus illegal residuals.
+
+Musical score, hand-set, same units as the acoustic score so one constant trades them off:
+- Out of the estimated scale: a fixed penalty larger than a diatonic step.
+- Interval to the previous kept candidate and to the next: diatonic second cheap, semitone inflection in the scale medium (so minor 2nds and leading tones are legal), skip dearer, leap dearer still.
+- Filling the scale tone between two neighbors that are a third apart: a bonus on that middle candidate.
+- In minor, a semitone below the tonic leading into the tonic is as cheap as any other in-scale second. The lowered 7th is legal too; the following tonic is what prefers the raised one.
+
+Acoustic score: squared residual in cents to the candidate. The decoded pitch at `relCents` 0 has cost 0. The weights must be weak enough that an illegal residual never wins, and strong enough that a legal lean loses when both neighbors and the scale agree.
+
+## Rhythm half
+Pass 1 is today's `quantize`. Split the **kept** onsets into phrases wherever the sounded gap (end of the kept note's audio to the next kept onset) is ≥ 0.3 s. A staccato quarter whose next onset is still on the next beat stays in the phrase.
+
+Dominant grid, from pass-1 positions, only if the phrase has **at least 4** onsets:
+- ≥ 80% of onsets on the beat → beat grid (quarter in 4/4, dotted quarter in 6/8).
+- else ≥ 80% on the next coarser subdivision that is not the sixteenth → that grid (eighths in 4/4).
+- else no second pass.
+
+Second decode of that phrase only. The local tempo from pass 1 is frozen. Position costs change and stay finite:
+- Beat-dominant: sixteenth cost and odd-gap cost go up. Eighth cost stays, so a real off-beat eighth can still win.
+- Eighth-dominant: sixteenth cost goes up. Eighth cost and the odd-gap cost for true eighth gaps stay.
+- 6/8: "on the beat" means the dotted-quarter beat already in `beatUnits`. Do not tax the eighths a 6/8 lilt needs. Only the sixteenth gets more expensive.
+
+The two acceptance cases below set the raised costs. One constant has to hold an ~80 ms late quarter on the beat **and** keep a sixteenth that was actually played on the sixteenth. If no constant does both, stop and say so; do not forbid sixteenths and do not snap note-by-note outside the Viterbi.
+
+## Tests (write these when implementation starts; they are the spec)
+
+### `src/lib/transcription/context.test.ts` — pitch, no audio
+Construct `PitchEvent`s with `relCents`. Tempo 120 so an eighth is 0.25 s. Estimated key comes from the notes themselves.
+
+| Case | Input | Expect |
+|---|---|---|
+| Leaning in-key neighbor | C major scale degrees, one long F (between D and the next F) at `relCents` −40, i.e. sung toward E. Decoded `C D F F G A B C` | Third note becomes E. Count unchanged. |
+| Centered chromatic | Same line, that F at `relCents` 0 | Stays F. |
+| Lean too small on a long note | Same F at `relCents` −20 (80¢ from E, past the 65¢ veto) | Stays F. |
+| Short note, milder lean | Same F shorter than an eighth, `relCents` −20 (80¢, on the short veto) | Becomes E. |
+| Real accidental | Long E♭ in C, `relCents` +5, neighbors that would "prefer" E | Stays E♭. |
+| No key | Chromatic walk, one note leaning 40¢ | Nothing moves. `estimateMelodyKey` is null. |
+| Leading tone kept | D minor line `D F A D E F G C♯ D`, C♯ long, `relCents` −10 | Stays C♯. Key is D minor. |
+| Leading tone gained | Same line with C instead of C♯, C long, `relCents` +40, next note D | Becomes C♯. |
+| Breath isolates phrases | Two scales separated by ≥ 0.3 s. Only the second has a leaning miss | The first phrase is unchanged. |
+| Flags survive | The moved note has `slurredIn` or `reattack` | The flag is still on that onset. `cents` / `relCents` shift by the step. |
+| No whole-tone | Long G at `relCents` +40 between F and A (A is two semitones up) | Stays G. A is not a candidate. |
+
+Regression, already in `melodyKey.test.ts`: the ±45¢ whole-take shift, the −40¢ stay, the chromatic walk, G-major F♯, and A-minor vs C-major estimation all stay as they are. The new pass runs after that shift and must not undo it.
+
+Spelling, in `pipeline.test.ts` if it is not already asserted: a G-major line transcribed with `keySig` C puts F♯ on the staff as an accidental and leaves the preview signature at C.
+
+### `quantize.test.ts` — new `describe`, plus the file's current tests stay green
+Click on, tempo 120, `beatZeroSec` 0, 4/4, unless a row says otherwise. A sixteenth is 125 ms.
+
+| Case | Input | Expect |
+|---|---|---|
+| One late quarter | Eight quarter onsets exact, except onset 5 at +80 ms | All eight onsets on quarters. No tied sixteenth. |
+| Real sixteenth | Quarters, plus one dotted eighth + sixteenth whose onset is actually on that sixteenth | The sixteenth remains. The quarters remain. |
+| Next phrase is sixteenths | The quarter phrase, then ≥ 0.3 s of silence, then eight exact sixteenths | Quarters stay quarters. Sixteenths stay sixteenths. |
+| Eighth phrase | Eight eighths, one onset +40 ms | Still eighths. Not quarters, not sixteenths. |
+| Too short to adapt | Three quarters, the middle one +80 ms | Whatever pass 1 already does. The phrase grid does not rewrite it. |
+| Eighth grid option | `grid: 2` and a late onset | No sixteenth appears. |
+| 6/8 lilt | The existing 6/8 row (quarter-eighth, dotted quarters, small jitter) | Unchanged. |
+| Odd gap | Eight quarters, one onset 50 ms early | Still quarters. No 5- or 7-sixteenth gap. |
+
+These existing rows must stay green without being loosened: ±60 ms quarters at 100 bpm, dotted rhythms at ±25 ms, even quarters with no click, the slurred-in off-pitch start that is absorbed, and the real dotted-eighth + semitone sixteenth that is kept.
+
+## Gate
+- New tables above, all green.
+- `npx vitest run src/lib/transcription` and `npx tsc -b` clean.
+- `detect.test.ts` pitch sequences unchanged on fixtures that are already in tune (a centered diatonic note does not move).
+- No eval-harness synth take in this slice. Add one only after the pure tests pass, for a line that the unit tests already describe.
+
+## Out of scope
+Adding or deleting notes, triplets, changing the page's key signature, an LLM or a second audio net, and refitting weights on saved corrections. Weight fitting is a later slice and only if a hand-set constant cannot satisfy both the late-quarter row and the real-sixteenth row.
+
+---
+
+# Transcription: articulation + note-edge accuracy across instruments (plan, 2026-12-12)
+
+## End goal
+One decoder that transcribes **voice, winds, bowed strings, and plucked/keys** from a mic or an upload,
+with note boundaries placed where the player articulated and every note's pitch read from its stable
+part. "Done" means all of these hold on the eval harness, and Phase 6 passes on real takes:
+
+| Gate (eval harness, all takes) | Target |
+|---|---|
+| Existing 36 voice takes: pitch errors / extra or missing notes / onsets / lengths | stay **0 / 0 / 0 / 0** (1 known legato flat-start onset allowed) |
+| New instrument takes: extra or missing notes | **0** on clean takes, ≤ 1 per take at SNR 14 |
+| Boundary onset F1 (±50 ms, before quantizing), every source family | ≥ **0.97** |
+| Repeated same-pitch notes (tongued, re-bowed, re-struck, "la-la") | ≥ **98 %** split, **0** false splits on held notes with vibrato/tremolo |
+| Edge errors: a note's attack or release read as a separate note | **0** on edge-stress takes |
+| Offset error (median, articulated notes) | ≤ **30 ms** |
+| Decode time | ≤ **0.5 s per 60 s** of audio |
+| vitest + `tsc -b` + build + lint | clean |
+
+**The two problems this plan fixes.**
+- **Articulation vs. a held note.** Re-attack detection (`contour.ts` `reattacks`, `mergeDropouts`) is a chain of
+  fixed, voice-tuned "level dips then recovers" rules: 9 dB dip, 8 dB V-dip, 1.8× the typical dip, pieces of at least 93 ms. Plucked and keyed sources
+  re-strike while the level is decaying (no dip). Tongued winds leave 15–40 ms gaps that the 23 ms RMS window
+  smooths away. Bow changes show mostly as noise, not level. The re-attack search also runs only
+  inside same-pitch runs, after pitch has been decided.
+- **Note edges read as other notes.** Attacks have tolerant states in the Viterbi and `absorbScoops`;
+  **releases have nothing**. A fall-off, a breath sag or a decaying string into silence emits a short wrong
+  note. The 4-frame decoder minimum and the half-16th minimum in cleanup only catch the shortest of these. Core pitch skips a fixed
+  25 % / 15 % of the note instead of following where the pitch is actually stable.
+
+**The approach (the user's idea, generalised).** Segment by articulation first, then decode pitch within the segments:
+articulation evidence becomes a per-frame boundary probability fed INTO the Viterbi. Changing note is
+cheap at a likely boundary and expensive between boundaries, so each articulated segment collapses
+to its stable pitch (attack and release included). Slurs are handled inside a segment by a change rule that
+requires a stable plateau on both sides of the change.
+
+Order: measure first (Phase 0), then the cheap edge fixes that don't depend on articulation (Phase 1),
+then the new articulation signal (2–3), then wire it into the decoder (4), then per-source tuning (5),
+then real-world verification (6). Each phase must keep every earlier gate green.
+
+## Progress (2026-12-13)
+The plan is implemented, with the deviations listed below. Phases 0–3 and 5 are done, plus the
+click-bleed and real-take feedback parts of Phase 6. Phase 4's cuts are post-hoc rather than inside
+the Viterbi.
+
+| Eval (boundaries on the cleaned line) | Baseline (73 synth takes) | After Phase 1 (91 takes) | Now (91 takes, source Auto) |
+|---|---|---|---|
+| Onset F1: voice / wind / bowed / plucked | 0.974 / 0.845 / 0.769 / 0.727 | 0.985 / 0.806 / 0.726 / 0.735 | 0.984 / 0.948 / 0.922 / 0.993 |
+| Repeats split | 138/193 | 158/315 | 299/315 |
+| Edge errors (attack/release) | 8 / 36 | 11 / 20 | 2 / 23 (release/sag takes: 0) |
+| TOTAL pitch errors / extra or missing notes | 72 / 72 | 158 / 158 | 18 / 15 |
+| Median offset error | 4 ms | 4 ms | 4 ms |
+| Decode time, real takes | — | — | 0.42–0.50 s per 60 s |
+
+Baseline has no soundfont takes; the later columns include 16. Edge counts before 2026-12-13 also
+counted correct-but-late notes as attack edges.
+
+**What was built:**
+- **Phase 0:**
+  - stress takes for tongue, bow, pluck, release, sag, slur step and click bleed, plus guard takes;
+  - a Node soundfont renderer (`instruments.ts`, mpg123-decoder) with 16 humanised piano, guitar,
+    trumpet, sax, flute, horn, violin and cello takes;
+  - boundary metrics (`boundaries.ts`): onset F1, signed onset bias, offset error, edge classes,
+    repeat splits;
+  - `scripts/transcription-eval/time-decode.ts` for per-stage timing.
+- **Phase 1:**
+  - release chain in `viterbiNotes`, exiting only to silence (exiting into a note swallowed a legato
+    semitone 16th);
+  - `absorbTails`;
+  - stability-weighted `corePitch`.
+- **Phase 2:** `cues.ts`, covering fine level, SuperFlux (two real frames per complex FFT), rise and
+  aperiodicity.
+- **Phase 3:**
+  - `boundary.ts` candidates with 13 features and a 13→8→1 MLP. Logistic regression could not separate
+    breathy/tremolo wobble from soft instrument attacks.
+  - Weights in `boundaryModel.ts`, refit with `pnpm eval:transcription --fit`.
+  - `calibrate()` may only RAISE the threshold (0.5–0.8). At a 0.3 floor, piano beating on the first
+    real keys take was cut as two re-strikes.
+- **Click bleed (from Phase 6):**
+  - the metronome schedule goes to the worker (`clicks.ts`);
+  - contour bins on click partials are excluded while a click sounds;
+  - a boundary on a click needs p ≥ 0.95, and to split a same-pitch run it also needs a level dip
+    3 dB beyond the take's typical dip.
+- **Phase 4 (partial):** same-pitch runs are cut at accepted boundaries, with pieces of at least
+  9 frames. `mergeDropouts` and `slurredIn` use the boundaries. `monophonicDecoder` runs everything
+  up to the threshold once, then segments per threshold floor.
+- **Phase 5:**
+  - `profiles.ts` sets the articulation-threshold floor per source: voice 0.5, wind 0.3, bowed 0.4,
+    plucked 0.5.
+  - `source.ts` guesses the source from note-body level slope and pitch wobble. Steady pitch with
+    decay means plucked, steady pitch with a held level means wind, anything else means voice.
+  - "Sound source" select in the setup step, plus "Heard as" in the review footer. Changing it
+    re-decodes in the worker from the kept posteriors; the model does not re-run.
+- **Phase 6:**
+  - "Save take (dev)" stores `proposed` and `corrected` notes. `--wav` scores against your
+    corrections, so real takes get ground truth from simply fixing the preview.
+  - `localTypicalDip` now ignores silence. The gated floor counted as 0 dB dips near rests and the
+    take's end, which caused the tremolo tail split.
+  - Model refit.
+- **Tests:**
+  - `source.test.ts` covers the source guess and threshold floors.
+  - `detect.test.ts` now also runs the full audio path on 9 fixtures, using re-synthesised PCM.
+
+**Tried and dropped:**
+- **Snapping note starts to the fine level rise (Phase 4 "boundary timing").** Voice starts are
+  already +6 ms. Sustained soundfont starts are +17–50 ms because the samples swell in, so the
+  steepest rise is that late too. Snapping changed nothing there and cost violin F1.
+- **"A re-attacked piece must regain the level"** never fired on any take.
+
+**Not done, by decision:**
+- **Soft cuts inside the Viterbi and `validateSlurs`.** The remaining misses are candidates the
+  model scores low, which soft cuts would not change. No slur take fails today.
+- **Key prior.** Every remaining pitch error is a split or merge, not a wrong pitch. The flat-start
+  takes already quantize correctly.
+
+**Still failing the End goal:**
+- **Wind (0.948) and bowed (0.922) F1, repeats 299/315.** The misses are soft-tongued trumpet and
+  sax and détaché violin and cello soundfont repeats with no level dip and little flux (p 0.1–0.5).
+  On violin they are the take's first repeats, where the "typical" flux and dip are made of the
+  repeats themselves.
+- **`snr8_tremolo12_vib60`:** two tail splits. SNR 8 is beyond the gate.
+- **`click_bleed_halves`:** the last note splits.
+- **`attack_legato_flat100`:** a known failure.
+- **guard_tail16ths:** phrase-final 16ths before a rest are quantized as 8ths. This is the quantizer,
+  not the decoder.
+- **Decode time:** right at the 0.5 s per 60 s budget on the keys take.
+- **Real takes:** need corrected saves. The keys take is auto-detected as piano and reads cleanly.
+  The G5→F5 at 8.7 s is real; the F5 is the stronger pitch from 8.77 s. Voice take 3 keeps a C3
+  re-attack at 6.98 s, which has a real ≥ 6 dB level drop.
+
+## Phase 0 — Measure instruments and boundaries  [~1.5 days]
+- [ ] **Instrument takes from real samples.** The app's soundfonts (MusyngKite mp3, gleitz CDN) via a
+      Node renderer in `scripts/transcription-eval/render.ts`: fetch each instrument's `-mp3.js` once into
+      `.cache/`, decode with a pure-JS mp3 decoder (dev dependency), schedule notes from a `Take`
+      with exact ground truth. (`renderScoreToWav` uses Tone.Offline: browser only.) Families and takes:
+      - keys/plucked: piano, guitar (nylon) — repeated notes at 8ths/16ths, legato scale, staccato
+      - winds: flute, trumpet, clarinet — repeated tongued notes, legato (slurred) scale, mixed
+      - bowed: violin, cello — détaché repeats, legato scale
+      Soundfont samples are too clean. Add humanisation: per-note detune ±15¢, timing sd 15 ms, and
+      SNR 20 / 14 room-noise variants (reuse `room`).
+- [ ] **Synthetic articulation stress takes** (extend `takes.ts` `synth`, bump `SYNTH_VERSION`):
+      - `tongue: { gapMs, noise }`: a 15/25/40 ms gap with a short noise burst ("t"); soft "d" = 6 dB dip, no gap
+      - `bow: { noiseMs, dipDb }`: bow-change noise burst, 0–3 dB level change, pitch unbroken
+      - `pluck: { decayDb }`: exponential decay; re-strike from the decayed level, no dip
+      - `release: { cents, dur }`: pitch fall at note end (−100/−200¢ over 80–150 ms), into silence
+      - `sag: { cents }`: wind-style flattening as the level fades
+      - `slurStep`: legato step with a 30–60 ms transition, no level change (must NOT be cut as articulation,
+        must still change note)
+- [ ] **Boundary metrics** in `run.ts`, measured on raw `detectNotes` output before `transcribe`:
+      onset precision/recall/F1 at ±50 ms, median |offset error| for articulated notes, and pitch
+      errors classified as **attack / middle / release / whole-note** (a wrong-pitch segment within
+      120 ms of a true onset or offset is an edge error). Per-family summary rows plus a TOTAL row.
+- [ ] Ground-truth boundary labels for real takes: `--wav file.wav --truth file.truth.json`
+      (onsets/offsets/midi, written by hand or exported from a corrected preview). Collect ≥ 10 real
+      takes (voice ×4, wind ×2, strings ×2, piano/guitar ×2) via "Save take (dev)" into
+      `scripts/transcription-eval/real/` (gitignored if large; keep a manifest).
+- [ ] Record the BASELINE table for all of the above in this file before changing any decoder code.
+
+**Gate:** harness runs all families in < 2 min cold, seconds cached; baseline recorded.
+
+## Phase 1 — Note edges: release states, tail absorption, stability-weighted pitch  [~1 day]
+Independent of articulation work; likely the biggest quick win on "edges read as another note".
+- [ ] **Release chain in `viterbiNotes`**: `RELEASE_FRAMES` (≈ 10, 116 ms) states per note, entered
+      only from the note's held state, pitch may wander `RELEASE_SIGMA` (≈ 1.2 st) at a small per-frame
+      cost, exits ONLY to silence or to a new note's attack chain (never back to held). Mirror of the attack chain.
+      State count grows from 1 + 88·11 to 1 + 88·21 states: check the decode-time gate.
+      Restrict notes to ±30 semitones of the take's median pitch if it is too slow.
+- [ ] **`absorbTails`** (counterpart of `absorbScoops`): a short segment (≤ 10 frames), joined to its predecessor,
+      followed by silence (≥ 2 frames), whose pitch sweeps AWAY from the predecessor (≥ 0.2 st) or is
+      ≤ 6 frames → merged into the predecessor. A short held final note (stable pitch) stays.
+- [ ] **Stability-weighted core pitch** (replaces the fixed `skipA`/`skipB` in `decodeMonophonic`): frame weight =
+      salience × 1 / (1 + |dp/dt| / 0.05 st per frame), excluding decoded attack/release frames, weighted
+      median. `cents`/`relCents` come from the same estimate.
+- [ ] Unit tests on stress takes: `release_fall200`, `sag_wind`, plus guards (a real short final note,
+      a fast run ending on a 16th).
+
+**Gate:** 0 edge errors on release/sag takes; existing 36 voice takes unchanged.
+
+## Phase 2 — Articulation cues from the audio  [~1.5 days]
+New pure module `src/lib/transcription/cues.ts`, computed from PCM in the worker next to `frameEnergyDb`,
+all resampled onto model frames (`frameToTime`), with per-frame values at fine resolution kept for timing.
+- [ ] **Fine level envelope**: RMS at hop 64 (2.9 ms), 256-sample window, noise-floor subtracted like
+      `voiceLevelDb`. Gives gap depth/length for tongued notes and exact onset times.
+- [ ] **SuperFlux onset strength** (Böck & Widmer 2013): log-magnitude STFT (1024 window, hop 64), a max filter across 3
+      frequency bins on the previous frame before differencing, so vibrato does not register as flux; half-wave rectified sum.
+- [ ] **Rising-edge cue**: positive slope of the fine level over 10–20 ms, normalised by the
+      preceding 50 ms level. Catches plucked/piano re-strikes where there is no dip.
+- [ ] **Aperiodicity**: YIN cumulative-mean-normalised difference minimum at the decoded f0's lag
+      (cheap: one lag region, not a full search), per model frame. Consonants, tongue strikes and bow
+      changes go noisy even when the level holds.
+- [ ] **Pitch-continuity break**: from the existing `pitch`/`salience`. A NaN, a salience drop, or a > 50¢ jump
+      that recovers within 60 ms.
+- [ ] Performance budget: all cues together ≤ 0.15 s per 60 s in the worker. Unit tests per cue on
+      synthetic PCM (gap, noise burst, re-strike, vibrato-only, tremolo-only).
+
+**Gate:** on Phase 0 takes, every true articulation has at least one cue above its no-articulation 99th
+percentile. Report per-family cue distributions (true boundaries vs. held-note frames) in this file.
+
+## Phase 3 — Fused boundary score with per-take calibration  [~1.5 days]
+- [ ] **Candidates**: local maxima of (SuperFlux + rising edge + onset head) and local minima of the fine
+      level, merged within 25 ms. Features per candidate: dip depth relative to the note's typical dip (`typicalDip`), gap
+      length, flux, rising edge, aperiodicity peak, continuity break, onset-head value, salience dip.
+- [ ] **Score** = logistic model over the features. Fit offline with `scripts/transcription-eval/fit-boundaries.ts`
+      on labelled candidates from all Phase 0 takes (synthetic + real). Commit the weights as constants
+      in `cues.ts` along with the fit report (per family precision/recall). No runtime ML dependency.
+- [ ] **Per-take calibration**: the candidate scores in one take are bimodal (wobble vs.
+      articulation). Shift the decision threshold to the Otsu split of the take's own score
+      distribution, clamped to [0.3, 0.7] probability so a take with no repeated notes (all one mode)
+      doesn't invent boundaries. Generalises `typicalDip` / `DIP_STANDOUT` to every cue.
+- [ ] Output: `boundary: Float64Array` (per model frame, 0–1) and `onsetSec[]` (fine-resolution times of
+      accepted boundaries).
+- [ ] Tests: vib70, tremolo12/9, wobble60 → no boundary inside notes; tongue/bow/pluck/"la-la" →
+      ≥ 98 % recall.
+
+**Gate:** boundary F1 ≥ 0.97 per family, measured on boundaries alone (not yet in the decoder).
+
+## Phase 4 — Articulation-first decoding (soft cuts in the Viterbi)  [~2 days]
+- [ ] `viterbiNotes` takes `boundary[t]`. Transition costs become frame-dependent:
+      - note → **different** note: `changeCost · (1 − b) + lowCost · b`. Between boundaries the change is
+        `changeCost × INSIDE_MULT` (≈ 1.5–2). At a boundary it is cheap.
+      - note → **same note's attack** (a re-articulation): allowed only with cost `reCost − k·log b`. This
+        folds re-attack splitting into the decoder.
+      - Attack chain entry remains the only way into a note, so every articulated segment gets one attack.
+- [ ] **Slurs inside a segment**: a pitch change with no boundary needs a stable plateau on both sides
+      (≥ `max(7 frames, ⅓ of a 16th at the decoded tempo)` within ±0.4 st of each note) and a monotonic transition.
+      Enforce as a post-check `validateSlurs` that merges a failing change into the longer neighbour
+      (replaces `absorbWander` + most of `absorbGlides`; keep them until the eval proves the replacement).
+- [ ] **Boundary timing**: segment start = the fine `onsetSec` when a boundary is within ±40 ms. Otherwise
+      (slur) the midpoint of the pitch transition. End = where the fine level falls 15 dB below the
+      note's peak, or the next onset, whichever is first (plucked sources: see Phase 5).
+- [ ] Remove the post-hoc `reattacks` pass and the energy-dip parts of `mergeDropouts` once their takes pass
+      through the decoder. Keep the dropout rejoin only for pitch-track gaps with no boundary.
+- [ ] `PitchEvent.reattack` / `slurredIn` now come from the boundary decision (same meaning, so
+      `clean.ts` and `quantize.ts` are unchanged). Add `boundaryProb` for debugging in `--wav` output.
+
+**Gate:** every row of the End goal table except decode time on real takes; voice takes still 0/0/0/0.
+
+## Phase 5 — Source profiles  [~1 day]
+- [ ] `SourceProfile = 'voice' | 'wind' | 'bowed' | 'plucked'`: per-profile overrides of cue weights,
+      Viterbi `sigma` (vibrato tolerance: voice 0.45, wind/bowed ~0.35, plucked ~0.25), attack/release
+      chain lengths, offset rule (plucked: end = next onset or a decay to −30 dB; no dropout rejoin).
+- [ ] **Auto-detection** in the worker from the first notes: post-onset decay slope (exponential decay →
+      plucked), vibrato depth/rate, attack transient sharpness (flux peak width), aperiodicity at onsets.
+      Confidence below a threshold → fall back to a neutral profile.
+- [ ] UI: "Source" selector in the transcription setup step (Auto default; Voice / Wind / Strings /
+      Piano·Guitar), stored with the take in `TranscriptionSettings` (separate from the target
+      instrument `range`). Re-decoding on change needs the posteriors and cues kept in memory: the worker
+      returns them, and `detectNotes` re-runs on the main thread (pure).
+- [ ] Refit Phase 3 weights per profile if one shared model misses the per-family gate.
+
+**Gate:** auto-detection picks the right family on ≥ 90 % of eval takes; with the right profile
+forced, each family passes; with Auto, no family regresses vs. forced by more than 1 error.
+
+## Phase 6 — Musical prior + real-world verification  [~1 day + testing]
+- [ ] **Key/interval prior in the Viterbi**: entering an out-of-key note costs +`KEY_COST` (small, ≈ 0.5),
+      intervals > an octave +`LEAP_COST`. Keep `snapToKey` as the post-check; confirm the chromatic in-tune
+      take and `key_F_bnatural_intune` are untouched.
+- [ ] **Review-pane feedback log (dev)**: when the user merges/splits/re-pitches notes in the preview,
+      append {time, action, before, after} to the "Save take (dev)" JSON. This turns real corrections into
+      labelled boundary errors for refitting.
+- [ ] **Real-take pass**: the ≥ 10 Phase 0 real takes plus fresh ones in Chrome (wired + Bluetooth
+      headphones, mic + upload): every End goal row. This replaces/absorbs the open Phase 4 human
+      verification below.
+- [ ] Final review table (baseline vs. each phase) appended here.
+
+## Out of scope / later
+- Replacing Basic Pitch or adding a second model (ROSVOT/VOCANO-style onset/offset networks): only if
+  Phase 4 misses the gate on real takes and the failures trace to the posteriors, not the decoding.
+- Polyphonic sources (chords on piano/guitar): still decoded as one voice.
+- Triplets/swing: Phase 3 of the plan below, unchanged.
+
+---
+
+# Transcription accuracy — pitch + rhythm (plan, 2026-12-12)
+
+Research (two agents, real Basic Pitch on synthetic sung takes) found one shared root cause and a set
+of rhythm-specific bugs:
+- **The monophonic decoder is not wired in.** `contour.ts` `decodeMonophonic` (Viterbi over notes,
+  tuning track, re-attack splitting, glide absorption, +1 contour-bin calibration) has no callers.
+  `basicPitch.worker.ts:43` still runs Basic Pitch's polyphonic `outputToNotesPoly`. Shipped path:
+  2–12 pitch errors per 16-note take (wide vibrato: 25 notes out for 16 sung); decoder: 0 errors on 10/13.
+- Rhythm: gaps > 2 bars clamped (`quantize.ts:93,128`) shift everything after; first note forced to
+  bar position 0 (`:110,:171`) mis-bars pickups; the click only scores the FIRST note (`:110-116`);
+  proportional `SUSTAIN` rest rule turns breaths into note+rest (`:197-213`); `outputLatency` always
+  reads 0 through standardized-audio-context and input latency is ignored (`useTranscriptionCapture.ts:127-129`).
+- Baseline: `npx vitest run src/lib/transcription` → 80/81; the failure is the stale octave test
+  (`clean.test.ts:37`, 0.4 s note vs `OCTAVE_BLIP_MAX` 0.15 s).
+
+Order matters: build the measurement harness first so every later step is judged on numbers, then
+fix detection (it changes what rhythm sees), then rhythm.
+
+## Phase 0 — Measurement harness  [~0.5 day]
+`/tmp/bp` and `/tmp/rhythm-exp` hold the agents' generators/evaluators; `/tmp` is volatile, so copy first.
+- [x] `scripts/transcription-eval/takes.ts` (as built): seeded synthetic takes (harmonic voice-like tones). Pitch
+      set: clean, vib ±30/±70¢, flat 40¢ + vib, drift 0→−80¢, sharp 55¢, scoop −100/−200¢, breathy,
+      jitter, weak fundamental, low male, legato glides. Rhythm set: long note+rest (40/48 16ths),
+      repeated notes with 15/25/35 ms gaps, detached quarters at 55–60 %, half + 350 ms breath,
+      140 bpm with 250 ms gaps, pickup on beat 4 / on "and of 4", 3/4 Happy Birthday, ±30/±45 ms jitter.
+      Each take carries its ground truth (midi, onset/length in 16ths).
+- [x] `scripts/transcription-eval/run.ts` (as built; `pnpm eval:transcription [filter] [-v]`, posteriors cached in `.cache/`): run the real model in Node, then the SAME pure code the
+      worker uses (see 1.1) and `transcribe()`. Report per take: note count, pitch edit distance,
+      onsets exact (in 16ths), lengths exact. `npm run eval:transcription`. Not part of vitest (slow).
+- [x] Vitest fixtures (vib70, sharp55, drift, scoop200, legato glide; ~140 KB each): posteriors for ~5 short takes (clean, flat40+vib, vib70, repeated notes,
+      drift) stored compactly (uint8-quantized, gzipped, ≤ ~200 KB each) in
+      `src/lib/transcription/__fixtures__/` with a tiny loader. Lets CI test the decoder on real
+      model output without running the model.
+- [x] Record the baseline numbers table here before changing anything (see Review below).
+
+## Phase 1 — Pitch  [~1.5–2 days]
+
+### 1.1 Wire the decoder  [SMALL — biggest single win, also fixes rhythm P2/P3]
+- [x] New pure `src/lib/transcription/detect.ts`: `detectNotes({frames, onsets, contours}, pcm)` →
+      `decodeMonophonic({...post, energyDb: frameEnergyDb(pcm, frames.length)})`. Worker becomes:
+      collect posteriors → `detectNotes` → post. Drop `outputToNotesPoly`/`addPitchBendsToNoteEvents`/
+      `median`/`CONTOUR_BINS_PER_SEMITONE` from the worker. Eval harness imports `detectNotes` so
+      it measures exactly the shipped path.
+- [x] `frameEnergyDb` indexes samples as `f * HOP`, ignoring the ~3 ms-per-2 s window offset that
+      `frameToTime` applies. Locate each frame's window via `frameToTime(f) * SR` instead (keeps
+      energy dips aligned with onset peaks on long takes).
+- [x] Check `cleanNotes`' `minAmplitude` 0.25 against the decoder's amplitude scale (mean `near`
+      activation, not Basic Pitch's) on the harness; retune if quiet real notes are dropped.
+      → 0.25 kept (no harness note dropped). Added an energy silence gate (frames > 30 dB below the
+      take's 95th percentile are unvoiced) for ghost low notes in near-silence.
+
+### 1.2 Stop `clean.ts` second-guessing the decoder  [SMALL]
+The decoder already applies a tuning track and Viterbi stability; `clean.ts` re-rounds against its own
+±4 s median (`:64`) and runs the "longer fragment owns the pitch" ±1 sliver merge (`:102-104`).
+- [x] Use `midiNote` as decoded (no re-rounding); delete `tuningOffsets` and the ±1-semitone sliver
+      merge (scoops it used to hide are now absorbed in the decoder: `absorbScoops`). Keep: amplitude filter, monophony guard, same-pitch merge (respects `reattack`, which
+      the decoder now sets), octave fix, minimum length.
+- [x] Update `clean.test.ts` for the removed passes.
+
+### 1.3 Octave robustness  [SMALL]
+- [x] `viterbiNotes`: extra change cost for a direct ±12 (±11..13) jump between voiced notes, so a
+      harmonic-dominant stretch can't flip octaves cheaply.
+- [x] Octave-blip fix stays length-capped (documented intent: 69-57-69 leaps are real). Fix the stale
+      test: use a 0.1 s blip, and add a test that a 0.4 s octave leap-and-back is preserved.
+
+### 1.4 Key-aware tuning anchor  [SMALL–MEDIUM]
+`tuningTrack` anchors where the take starts; a singer uniformly ~55¢ sharp decodes a whole semitone
+up (16/16 wrong, internally consistent). The decoder's `cents` then sit near ±50 on every note.
+- [x] Pure `anchorToKey(events, keySig)` in `transcribe()` before `cleanNotes`: only when the
+      duration-weighted median |cents| > ~35 (anchor ambiguous), score shifts {−1, 0, +1} by
+      duration-weighted diatonic fit to `keySig`; shift only if the fit improves by a clear margin
+      (≥ 25 % of note time). Pure and re-run on key change like the rest of `transcribe`.
+- [x] Tests: sharp-55 take → correct in its key; chromatic in-tune melody → never shifted.
+
+### 1.5 Regression tests on real model output
+- [x] Decoder tests over the Phase 0 fixtures: exact pitch sequences for clean / vib30 / flat40 /
+      drift / vib70; repeated notes preserved.
+
+**Gate:** eval harness shows 0 pitch errors on the takes the agents measured (except legato/−200¢
+scoop repeated-note cases, tracked under 2.6), and all vitest green.
+
+## Phase 2 — Rhythm  [~3–4 days]
+
+### 2.1 Long gaps  [SMALL]
+- [x] `quantize.ts`: `maxK` from the data — `max(2*cap, ceil(maxIOI / tau[0] * 1.3) + 1)`, bounded
+      at 8 bars. The per-IOI `kLo..kHi` window already keeps compute proportional.
+- [x] Test: quarters, then note+rest spanning 40 and 48 16ths → next onset at 56 / 64, later notes unshifted.
+
+### 2.2 Keep the decoded bar position (pickups)  [SMALL]  ← needs your OK (behaviour change)
+- [x] Use the first kept note's decoded `p` as its onset instead of 0 (`:171`), so the first bar gets
+      leading rests and barlines land right. `startSec` → the first BAR's recording time
+      (`on[kept0] − p0 · localTau[0]`); check A/B alignment in ReviewPane/TranscriptionDialog.
+      → Per your call: only the position WITHIN the beat is kept (`p mod beat`), so a 16th pickup
+      is three 16th rests + the pickup, never a near-empty bar. `startSec` = that beat's start.
+- [x] Without a click: let the first note take any position with `posCost` + a mild extra cost,
+      instead of forcing p = 0 (`:110`). The metrical prior over the whole take then picks the
+      downbeat. The Lead-in rest button stays for manual correction.
+- [x] Tests: 16th pickup (click and free tempo), eighth pickup on "and of 4" (harness).
+
+### 2.3 Score every note against the click  [MEDIUM]
+- [x] When `beatZeroSec !== null`, add a per-transition phase term for the landing note j at p2:
+      Student-t on the circular distance between `(on[j] − lag − beatZero)/unitSec0` and `p2`
+      (same form as today's first-note term). Precompute per (j, p). Weight vs the IOI term and
+      the CLICK_PHASE_SD are tuned on the harness (they partly double-count).
+- [~] Tests: mixed 8th/dotted at ±45 ms jitter with click → ≥ 45/50 seeds exact (today 14/50);
+      ±30 ms → 50/50 (today 41/50).
+      → Reached 25/50 at ±45 ms and 44–46/50 at ±30 ms (CLICK_IOI_WEIGHT 0.25, CLICK_PHASE_SD 0.05).
+      The target was unrealistic: at ±45 ms Gaussian, ~10 % of onsets land > half a 16th off, and the
+      line contains a real 16th the metrical prior cannot protect. Looser phase SD trades ±45 ms
+      gains (30/50 at 0.1) for losses on 16th figures (38 → 30/50), so 0.05 stays.
+      Plus self-estimated residual lag (two-pass: loose decode → median phase residual → tight decode).
+
+### 2.4 Rests from seconds, not proportions  [SMALL]
+Replace `SUSTAIN`-based `noteLength` with absolute rules (starting constants, tune on harness):
+- rest only if `gapSec ≥ BREATH_SEC (0.3)` AND `gapSec − RELEASE_SEC (0.12) ≥ 2 grid units`;
+- then the note value = nearest SIMPLE value to `(soundSec + RELEASE_SEC) / tau`.
+- [x] Pass `nextOnsetSec` into `noteLength` (last note keeps a proportional 0.85 sustain: no next onset to measure a gap against). Target cases (become tests): quarters at 55–60 % → quarters;
+      half + 350 ms breath → half; 140 bpm quarters with 250 ms gaps → quarters; quarter sung over a
+      half-note IOI (0.6 s sound, 0.6 s gap at 100 bpm) → quarter + quarter rest; staccato 0.15 s on
+      quarter spacing → eighth + eighth rest.
+
+### 2.5 Latency compensation  [SMALL; calibration MEDIUM]  ← calibration needs your OK
+- [x] Read real latencies: read the browser context behind Tone's wrapper (`_nativeAudioContext`,
+      no context swap needed) so `outputLatency` is readable; add input latency from `track.getSettings().latency` when present.
+      beatZero-in-recording = `beatZeroCtxTime + baseLatency + outputLatency + inputLatency − firstSampleTime`.
+- [—] (declined: reported latency + self-estimated residual instead) Optional tap calibration in the setup step: 8 clicks, user claps/says "ta" along; energy
+      onsets → median offset → `localStorage['aria.transcription.latencyMs']`, applied additively
+      and replacing the fixed `CLICK_LAG` when present.
+
+### 2.6 Leftovers
+- [x] Repeated notes in pure legato / heavy scoops (decoder loses them): in `reattacks`, also accept
+      an onset peak + contour-salience dip, or a > 100¢ pitch dip inside a same-note run.
+      → Done as an energy-only dip (≥ 8 dB local minimum) since the model shows nothing there. Guard
+      against splitting vibrato with the vib70 fixture.
+- [x] Review-pane playback uses `detectedTempo` (not the typed tempo) for click-less takes.
+
+**Gate:** eval harness rhythm set: all onsets exact on the no-jitter takes, pickups barred right,
+long-gap takes unshifted; jitter targets in 2.3 met; vitest + `tsc -b` + build clean.
+
+## Phase 3 — Triplets / swing  [3–5 days]  ← optional, needs your OK
+- [ ] Triplet grid states (12 per beat) with a complexity penalty in `quantize.ts`; tuplet output
+      through `notate.ts` (currently throws below a 16th grid) and `rests.ts`.
+
+## Phase 4 — Human verification
+- [ ] Real singing in Chrome (wired + Bluetooth headphones): scale, a held vibrato line, repeated
+      notes, a melody with a pickup and a long rest. Compare against the eval harness numbers.
+
+## Review (2026-12-12)
+Eval harness, 21 synthetic takes (13 pitch, 8 rhythm), real Basic Pitch model → shipped code path:
+
+| | pitch errors | extra/missing notes | onsets wrong | lengths wrong |
+|---|---|---|---|---|
+| Baseline (polyphonic path) | 81 | 41 | 258 | 258 |
+| Decoder wired (Phase 1.1) | 22 | 6 | 55 | 69 |
+| Final | 0 | 0 | 0 | 0 |
+
+Pickup leads exact (16th pickup → 3 sixteenth rests; 8th on "and of 4" → 2). Click-jitter (exp.ts,
+50 seeds each): quarters ±30 ms 50/50, mixed ±30 ms 44–46/50, ±45 ms 25/50, 16th figures 49/50 at 90 bpm.
+vitest 429/429, `tsc -b` + build + lint clean. Browser (headless Chrome, upload path through the real
+worker): vib70 and the free-tempo 16th pickup both transcribe exactly; preview plays at the decoded ♩=91.
+Still open: Phase 4 (real voices, wired + Bluetooth headphones) and Phase 3 (triplets, deferred).
+
+### Follow-up: one sung note split into two short notes (real-voice testing)
+Two causes, both reproduced with new eval takes (10 added, 31 total):
+- Loudness tremolo (9–12 dB swells with vibrato) tripped the energy-dip re-attack rule → same pitch
+  chopped 2–3×. Fix: a dip must stand out (≥ 1.8× the run's median dip) and leave ≥ 93 ms pieces.
+- Off-pitch starts corrected after 100–150 ms (flat, overshoot, slow settle) became a 16th + the note.
+  Fix: a per-note attack phase in the Viterbi (≤ 116 ms, ±2 st, small per-frame cost) plus, in
+  quantize, cheap absorption of a note `slurredIn` (no gap, no consonant dip) from a short start
+  kept on the 8th grid. Known trade-off: an on-beat legato semitone 16th into its neighbour (Scotch
+  snap) reads as an off-pitch start.
+- Slow ±60¢ wander also skewed the tuning reference: smoothing window for tuning 8 → 11 frames.
+Eval: new takes 143 extra notes → 0 (one onset a 16th late on the legato flat-start take, inherently
+ambiguous); original 21 still exact; click-jitter numbers unchanged; 436 tests; decode 0.2 s per 68 s.
+
+Round 2 (still splitting on real voice; wrong accidental — tritone instead of 5th — in C):
+- Mid-note pitch dropouts (breathy/croaky moment, loudness kept) split every note: rejoin was ≤ 35 ms
+  and vetoed by the onset head, which fires under vibrato. Now `mergeDropouts` lets the level decide:
+  same-pitch gap ≤ 14 frames (160 ms) with < 6 dB level dip (±3 frames) is one note. Takes
+  breathy_mid_60/110/140ms: every note split → exact; the "la-la" legato repeat (≈ 9 dB) still splits.
+- Borderline out-of-key decodes (e.g. F♯ sung 40–60¢ flat of G in C) → `snapToKey`: an out-of-key
+  note leaning ≥ 25¢ (relative to the take's own tuning) toward an in-key neighbour moves there.
+- Dev tooling: "Save take (dev)" in the review footer downloads WAV + settings JSON;
+  `pnpm eval:transcription --wav file.wav` prints raw events (cents, R/S flags) and the notation.
+- Found, not fixed: `transposeKeyFifths` wraps keys enharmonically (6♯ + M2 → 4♭) while note
+  spelling keeps letters, so transposed view mis-spells notes in 5–7-accidental keys.
+Eval 36 takes: 0 pitch errors, 0 extra notes; jitter unchanged; 442 tests.
+- Input independence: level rules are dB *differences* (ratios), so gain cancels (a −30 dB take
+  measures identical dips). Room noise doesn't — it fills dips (la-la 8.7 → 7.8 dB at SNR 14) — so
+  `voiceLevelDb` subtracts the take's noise floor (10th-percentile power, capped 12 dB under the
+  loud level) before any rule. Dips now 8.7–8.8 dB clean / −30 dB / SNR 20 / SNR 14. New variant
+  takes quiet30dB_/snr20_/snr14_ × 5: all exact. snr8_ (noise 8 dB under the voice) × 4: 2 errors
+  (5 without subtraction) — likely the pitch model struggling at that SNR, kept as a stress row.
+
+## Out of scope
+Swapping the pitch tracker (YIN/pYIN/CREPE): Basic Pitch's contour is already ~3¢ accurate per frame
+once calibrated; the errors were in how its output was decoded.
+
+---
+
 # Adjust-while-placing for symbols (2026-12-11)
 
 Goal: size symbols while you place them instead of placing then fixing. A plain click keeps today's

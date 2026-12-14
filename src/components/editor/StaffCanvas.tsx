@@ -13,6 +13,7 @@ import { useDeleteTrail, TRAIL_MS, type PendingRest } from './useDeleteTrail'
 import { renderGhostNote, type GhostRender } from './ghostNote'
 import { normalizeMeasureRests } from '../../lib/rests'
 import { writtenPitchToConcert, concertPitchToWritten, transposeMeasuresForDisplay, transposeKeySigForDisplay } from '../../lib/transposition/transpose'
+import { effectiveKeySig } from '../../lib/accidentals'
 import { selKey, selectionByEvent, isPitchSelected, type SelectionDrag } from './noteSelection'
 import type { Measure, TimeSig, KeySig, Duration, Accidental, ArticulationType, NoteArticulation, Tie, Clef, Note, NoteEvent, VoiceNumber, Pitch, Annotation } from '../../types/score'
 import type { ScoreAction } from '../../state/actions'
@@ -398,8 +399,8 @@ export function StaffCanvas({
   // What we draw: in transposed view, the part's written key + transposed notes
   // (ids preserved so ties/selection still match the concert-pitch store).
   const displayMeasures = useMemo(
-    () => (transposedView ? transposeMeasuresForDisplay(measures, instrument) : measures),
-    [transposedView, measures, instrument],
+    () => (transposedView ? transposeMeasuresForDisplay(measures, instrument, keySig) : measures),
+    [transposedView, measures, instrument, keySig],
   )
   const displayKeySig = useMemo(
     () => (transposedView ? transposeKeySigForDisplay(keySig, instrument) : keySig),
@@ -409,9 +410,10 @@ export function StaffCanvas({
   // system draw as half-curves to/from this system's edge (as on paper).
   const partialTieEvents = useMemo(() => {
     if (!pageMode || !fullMeasures) return undefined
-    const full = transposedView ? transposeMeasuresForDisplay(fullMeasures, instrument) : fullMeasures
+    // Only the global key is unknown here; a tie's two ends stay comparable under any one key.
+    const full = transposedView ? transposeMeasuresForDisplay(fullMeasures, instrument, keySig) : fullMeasures
     return full.flatMap(m => m.notes)
-  }, [pageMode, fullMeasures, transposedView, instrument])
+  }, [pageMode, fullMeasures, transposedView, instrument, keySig])
   // This canvas as a mark surface: hand-placed marks resolve from their beat anchor against these
   // columns, so they sit on the same beat in scroll mode, page mode and print.
   const markSurface = useMemo(
@@ -443,11 +445,13 @@ export function StaffCanvas({
 
   // A staff click resolves to a *written* pitch in transposed view; convert back to
   // concert before it is stored or compared against the concert-pitch store.
-  const toConcert = (pitch: Pitch): Pitch =>
-    transposedView ? writtenPitchToConcert(pitch, instrument) : pitch
+  // The concert key at `measureIndex` picks the enharmonic interval (see writtenTransposition).
+  const concertFifthsAt = (measureIndex: number): number => effectiveKeySig(measures, measureIndex, keySig).fifths
+  const toConcert = (pitch: Pitch, measureIndex: number): Pitch =>
+    transposedView ? writtenPitchToConcert(pitch, instrument, concertFifthsAt(measureIndex)) : pitch
   // Stored concert pitches spelled for hit-testing against the written display.
-  const toWritten = (pitches: Pitch[]): Pitch[] =>
-    transposedView ? pitches.map(p => concertPitchToWritten(p, instrument)) : pitches
+  const toWritten = (pitches: Pitch[], measureIndex: number): Pitch[] =>
+    transposedView ? pitches.map(p => concertPitchToWritten(p, instrument, concertFifthsAt(measureIndex))) : pitches
 
   useEffect(() => {
     if (!containerRef.current) return
@@ -788,10 +792,15 @@ export function StaffCanvas({
 
   const commitInsert = (events: NoteEvent[]) => {
     if (insertSession) {
-      const measure = measures[insertSession.measureIndex]
+      const idx = insertSession.measureIndex
+      const measure = measures[idx]
       if (measure && events.length > 0) {
-        pendingCenterRef.current = insertSession.measureIndex
-        dispatch({ type: 'INSERT_EVENTS', partId, measureId: measure.id, index: insertSession.gapIndex, events })
+        pendingCenterRef.current = idx
+        // Scratch notes were entered on the written staff.
+        const concertEvents = events.map(ev =>
+          ev.type === 'note' ? { ...ev, pitches: ev.pitches.map(p => toConcert(p, idx)) } : ev,
+        )
+        dispatch({ type: 'INSERT_EVENTS', partId, measureId: measure.id, index: insertSession.gapIndex, events: concertEvents })
       }
     }
     setInsertSession(null)
@@ -927,18 +936,19 @@ export function StaffCanvas({
     if (isDotted) patch.dots = 1
     if (selectedArticulation !== null) patch.articulations = toggledArticulations(ev.articulations)
     if (selectedAccidental !== null) {
-      if (pitchIndex !== undefined && ev.pitches[pitchIndex]) {
-        patch.pitches = ev.pitches.map((p, i) =>
-          i === pitchIndex ? { ...p, accidental: selectedAccidental } : p,
-        )
-      } else {
-        const clicked = toConcert(staffYToPitch(clickY, STAVE_Y, clef))
-        patch.pitches = ev.pitches.map(p =>
-          p.step === clicked.step && p.octave === clicked.octave
-            ? { ...p, accidental: selectedAccidental }
-            : p,
-        )
-      }
+      // The picked accidental spells the *displayed* note, so apply it in written space and
+      // store the result as concert (written F → F♯ on B♭ trumpet is concert E♭ → E♮).
+      const written = toWritten(ev.pitches, target.measureIndex)
+      const clicked = staffYToPitch(clickY, STAVE_Y, clef)
+      const isTarget = (i: number) =>
+        pitchIndex !== undefined && ev.pitches[pitchIndex]
+          ? i === pitchIndex
+          : written[i].step === clicked.step && written[i].octave === clicked.octave
+      patch.pitches = ev.pitches.map((p, i) =>
+        isTarget(i)
+          ? { ...p, ...toConcert({ ...written[i], accidental: selectedAccidental }, target.measureIndex) }
+          : p,
+      )
     }
     if (patch.pitches && patch.pitches.every((p, i) =>
       p.step === ev.pitches[i].step && p.octave === ev.pitches[i].octave && p.accidental === ev.pitches[i].accidental,
@@ -1489,7 +1499,7 @@ export function StaffCanvas({
       let pitches: Pitch[] | null = null
       if (!isRest) {
         const pitch = staffYToPitch(snapY, STAVE_Y, clef)
-        pitches = [toConcert(selectedAccidental !== null ? { ...pitch, accidental: selectedAccidental } : pitch)]
+        pitches = [toConcert(selectedAccidental !== null ? { ...pitch, accidental: selectedAccidental } : pitch, idx)]
       }
       const newId = crypto.randomUUID()
       placementAppendedRef.current = true
@@ -1514,7 +1524,7 @@ export function StaffCanvas({
       if (nearNote) {
         const measure = measures[nearNote.measureIndex]
         const ev = measure?.notes.find(n => n.id === nearNote.id)
-        if (ev?.type === 'note' && noteHasPitchAtStaffY(toWritten(ev.pitches), snapY, STAVE_Y, clef)) {
+        if (ev?.type === 'note' && noteHasPitchAtStaffY(toWritten(ev.pitches, nearNote.measureIndex), snapY, STAVE_Y, clef)) {
           applyModifierToExistingNote(nearNote, snapY)
           return nearNote.id
         }
@@ -1558,7 +1568,7 @@ export function StaffCanvas({
           pitch: toConcert((() => {
             const pitch = staffYToPitch(snapY, STAVE_Y, clef)
             return selectedAccidental !== null ? { ...pitch, accidental: selectedAccidental } : pitch
-          })()),
+          })(), idx),
           duration: selectedDuration, dots, voice: targetVoice, anchor, articulations: selArt(),
         })
 
@@ -2344,7 +2354,7 @@ export function StaffCanvas({
           top={CARD_PAD_Y + STAVE_TOP_Y - 96 - 16 - vOffset}
           capacity={measureRemainingBeats(measures[insertSession.measureIndex], effectiveTimeSigAt(measures, insertSession.measureIndex, timeSig))}
           timeSig={timeSig}
-          keySig={keySig}
+          keySig={displayKeySig}
           clef={clef}
           selectedDuration={selectedDuration}
           selectedAccidental={selectedAccidental}
